@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile document for an authenticated Google account user (PII isolated to owner).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified Gmail / Google account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name from Google profile."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "User avatar URL from Google profile."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["en", "fa", "ar", "tr", "ru", "zh"],
+          "description": "Per-account UI display language preference (defaults to English)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user record was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last profile update."
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "PineScriptDoc": {
+      "title": "PineScriptDoc",
+      "description": "A user-saved Pine Script v5 strategy stored under their private account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the strategy owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Human-readable name of the saved Pine Script strategy."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional short note or description for the strategy."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100000,
+          "description": "Pine Script v5 source code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the strategy was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the strategy was last saved."
+        }
+      },
+      "required": ["ownerId", "name", "description", "code", "createdAt", "updatedAt"]
+    },
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Per-user trading workspace preferences, active editor draft, and backtest risk settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the workspace owner."
+        },
+        "activeScriptId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Currently selected saved script ID or preset ID."
+        },
+        "draftScript": {
+          "type": "string",
+          "maxLength": 100000,
+          "description": "Latest Pine Script editor content."
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["1s", "5s", "10s", "15s", "30s", "45s", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"],
+          "description": "Preferred chart timeframe."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Native map of backtest risk management settings."
+        },
+        "activePair": {
+          "type": "object",
+          "description": "Native map of last selected CEX or DEX market pair."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["en", "fa", "ar", "tr", "ru", "zh"],
+          "description": "Optional synced language code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace preferences were first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last preferences sync."
+        }
+      },
+      "required": ["ownerId", "activeScriptId", "draftScript", "timeframe", "settings", "activePair", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/scripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/PineScriptDoc" },
+      "description": "Private saved Pine Script v5 strategies belonging to the user."
+    },
+    "/users/{userId}/workspace/{workspaceId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Private workspace settings, active pair, and latest editor draft for the user."
+    }
+  }
+}

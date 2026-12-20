@@ -1,0 +1,56 @@
+{
+  "users": {
+    "appleid20821@gmail.com": {
+      "email": "appleid20821@gmail.com",
+      "displayName": "Morteza Farhoomand",
+      "source": "firebase",
+      "firstSeenAtMs": 1796870300809,
+      "lastSeenAtMs": 1797574763368,
+      "trialEndsAtMs": 1797475100809,
+      "manualTier": "auto",
+      "manualPremiumEndsAtMs": null,
+      "note": ""
+    },
+    "vip3mtest_1796872824403@gmail.com": {
+      "email": "vip3mtest_1796872824403@gmail.com",
+      "displayName": "vip3mtest_1796872824403",
+      "source": "server",
+      "firstSeenAtMs": 1796872824413,
+      "lastSeenAtMs": 1796872824413,
+      "trialEndsAtMs": 1797477624413,
+      "manualTier": "auto",
+      "manualPremiumEndsAtMs": null,
+      "note": ""
+    },
+    "vip3mtest_1796872872135@gmail.com": {
+      "email": "vip3mtest_1796872872135@gmail.com",
+      "displayName": "vip3mtest_1796872872135",
+      "source": "server",
+      "firstSeenAtMs": 1796872872142,
+      "lastSeenAtMs": 1796872872142,
+      "trialEndsAtMs": 1797477672142,
+      "manualTier": "auto",
+      "manualPremiumEndsAtMs": null,
+      "note": ""
+    }
+  },
+  "wallets": {},
+  "tokenGate": {
+    "enabled": false,
+    "chainId": "ethereum",
+    "contractAddress": "",
+    "tokenSymbol": "TOKEN",
+    "tokenDecimals": 18,
+    "minAmount": 1,
+    "lastHourlyCheckAtMs": 1797441335262
+  },
+  "adminEmails": [],
+  "adminWallets": [],
+  "walletAdminSessions": [],
+  "chatMenuEnabled": true,
+  "tabLimits": {
+    "freeMaxTabs": 2,
+    "vipMaxTabs": 5
+  },
+  "featureGates": {}
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix ETHLab 2",
+  "description": "پلتفرم چارت زنده اتریوم (ETH/USDT) با دیتای مستقیم صرافی MEXC و موتور بکتست استراتژی‌های Pine Script v5.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en" dir="ltr" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0B0F17" />
+    <script>
+      (function () {
+        function isWalletExtensionConflict(msg, filename, stack) {
+          var m = String(msg || '');
+          var f = String(filename || '');
+          var s = String(stack || '');
+          var isExt =
+            /^(chrome|moz|safari|safari-web)-extension:\/\//i.test(f) ||
+            /(chrome|moz|safari|safari-web)-extension:\/\//i.test(s);
+          if (!isExt) return false;
+          return /Cannot redefine property:\s*ethereum|Cannot set property ethereum|evmAsk|window\.ethereum/i.test(
+            m + ' ' + f + ' ' + s
+          );
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var msg = event && (event.message || (event.error && event.error.message));
+            var stack = event && event.error && event.error.stack;
+            if (isWalletExtensionConflict(msg, event && event.filename, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <title>ETHLab — Live Crypto Chart &amp; Pine Script Strategy Backtester</title>
+    <meta name="description" content="Real-time Ethereum (ETH/USDT) &amp; DEX live chart platform with direct MEXC market data and a Pine Script v5 strategy backtesting engine." />
+    <meta property="og:title" content="ETHLab — Live Crypto Chart &amp; Pine Script Strategy Backtester" />
+    <meta property="og:description" content="Real-time Ethereum (ETH/USDT) &amp; DEX live chart platform with direct MEXC market data and a Pine Script v5 strategy backtesting engine." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#0B0F17] text-slate-100 antialiased selection:bg-blue-500/30">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

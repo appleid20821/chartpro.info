@@ -1,0 +1,369 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, -apple-system, sans-serif;
+    --font-display: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html[dir='rtl'] {
+    --font-sans: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-display: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, sans-serif;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--ws-bg);
+  }
+}
+
+/* Site-wide semantic theme tokens (Midnight default + Obsidian, Emerald Desk, Amber Terminal, Nordic Light, Ivory Desk) */
+:root,
+html[data-site-theme='nordic_light'] {
+  --ws-bg: #f1f5f9;
+  --ws-surface: #ffffff;
+  --ws-surface-alt: #f8fafc;
+  --ws-border: #e2e8f0;
+  --ws-accent: #2563eb;
+  --ws-accent-hover: #1d4ed8;
+}
+
+html.dark,
+html[data-site-theme='midnight'] {
+  --ws-bg: #070a10;
+  --ws-surface: #0b0f17;
+  --ws-surface-alt: #111622;
+  --ws-border: #1e2636;
+  --ws-accent: #3b82f6;
+  --ws-accent-hover: #2563eb;
+}
+
+html[data-site-theme='obsidian'] {
+  --ws-bg: #030406;
+  --ws-surface: #090b10;
+  --ws-surface-alt: #10131b;
+  --ws-border: #1c2230;
+  --ws-accent: #0ea5e9;
+  --ws-accent-hover: #0284c7;
+}
+
+html[data-site-theme='emerald_desk'] {
+  --ws-bg: #050c0a;
+  --ws-surface: #091512;
+  --ws-surface-alt: #0f201b;
+  --ws-border: #183029;
+  --ws-accent: #10b981;
+  --ws-accent-hover: #059669;
+}
+
+html[data-site-theme='amber_terminal'] {
+  --ws-bg: #0a0807;
+  --ws-surface: #13100e;
+  --ws-surface-alt: #1b1714;
+  --ws-border: #2b241e;
+  --ws-accent: #f59e0b;
+  --ws-accent-hover: #d97706;
+}
+
+html[data-site-theme='ivory_desk'] {
+  --ws-bg: #efece5;
+  --ws-surface: #faf8f3;
+  --ws-surface-alt: #f3efe6;
+  --ws-border: #ddd6c7;
+  --ws-accent: #0f766e;
+  --ws-accent-hover: #115e59;
+}
+
+/* Harmonized structural surfaces across custom dark themes (preserves semantic colors & WCAG contrast) */
+html[data-site-theme='obsidian'] .ws-themed-canvas,
+html[data-site-theme='emerald_desk'] .ws-themed-canvas,
+html[data-site-theme='amber_terminal'] .ws-themed-canvas,
+html[data-site-theme='ivory_desk'] .ws-themed-canvas {
+  background-color: var(--ws-bg);
+}
+
+html[data-site-theme='obsidian'] .ws-themed-surface,
+html[data-site-theme='emerald_desk'] .ws-themed-surface,
+html[data-site-theme='amber_terminal'] .ws-themed-surface,
+html[data-site-theme='ivory_desk'] .ws-themed-surface {
+  background-color: var(--ws-surface);
+  border-color: var(--ws-border);
+}
+
+html[data-site-theme='obsidian'] .ws-themed-surface-alt,
+html[data-site-theme='emerald_desk'] .ws-themed-surface-alt,
+html[data-site-theme='amber_terminal'] .ws-themed-surface-alt,
+html[data-site-theme='ivory_desk'] .ws-themed-surface-alt {
+  background-color: var(--ws-surface-alt);
+  border-color: var(--ws-border);
+}
+
+html[data-site-theme='obsidian'] .ws-tab-active,
+html[data-site-theme='emerald_desk'] .ws-tab-active,
+html[data-site-theme='amber_terminal'] .ws-tab-active,
+html[data-site-theme='ivory_desk'] .ws-tab-active {
+  background-color: var(--ws-surface);
+  border-top-color: var(--ws-accent);
+  border-left-color: var(--ws-border);
+  border-right-color: var(--ws-border);
+}
+
+/* Subtle tint harmonization for existing structural panels inside themed modes */
+html[data-site-theme='obsidian'] .dark\:bg-\[\#0B0F17\],
+html[data-site-theme='emerald_desk'] .dark\:bg-\[\#0B0F17\],
+html[data-site-theme='amber_terminal'] .dark\:bg-\[\#0B0F17\] {
+  background-color: var(--ws-surface);
+}
+
+html[data-site-theme='obsidian'] .dark\:bg-\[\#111622\],
+html[data-site-theme='emerald_desk'] .dark\:bg-\[\#111622\],
+html[data-site-theme='amber_terminal'] .dark\:bg-\[\#111622\] {
+  background-color: var(--ws-surface-alt);
+}
+
+html[data-site-theme='obsidian'] .dark\:bg-\[\#070A10\],
+html[data-site-theme='emerald_desk'] .dark\:bg-\[\#070A10\],
+html[data-site-theme='amber_terminal'] .dark\:bg-\[\#070A10\] {
+  background-color: var(--ws-bg);
+}
+
+html[data-site-theme='obsidian'] .dark\:border-\[\#1E2636\],
+html[data-site-theme='emerald_desk'] .dark\:border-\[\#1E2636\],
+html[data-site-theme='amber_terminal'] .dark\:border-\[\#1E2636\] {
+  border-color: var(--ws-border);
+}
+
+html[data-site-theme='ivory_desk'] .bg-slate-50 {
+  background-color: var(--ws-bg);
+}
+
+html[data-site-theme='ivory_desk'] .bg-slate-100 {
+  background-color: var(--ws-surface-alt);
+}
+
+html[data-site-theme='ivory_desk'] .bg-white {
+  background-color: var(--ws-surface);
+}
+
+html[data-site-theme='ivory_desk'] .border-slate-200 {
+  border-color: var(--ws-border);
+}
+
+/* Compact Focus layout density refinement */
+html[data-site-layout='compact_focus'] header.ws-main-header {
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
+}
+
+html[data-site-layout='compact_focus'] .ws-main-toolbar {
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+  gap: 0.3rem;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for code editor and trade log */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Glossy metallic gold VIP micro-label */
+@keyframes vip-gold-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -200% 50%;
+  }
+}
+
+.vip-gold-text {
+  background-image: linear-gradient(
+    110deg,
+    #b45309 0%,
+    #f59e0b 24%,
+    #fef08a 46%,
+    #ffffff 50%,
+    #fde047 54%,
+    #d97706 76%,
+    #f59e0b 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 4px rgba(251, 191, 36, 0.45));
+  animation: vip-gold-shimmer 2.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vip-gold-text,
+  .chat-emoji-bounce,
+  .chat-emoji-wiggle,
+  .chat-emoji-pulse,
+  .chat-emoji-float,
+  .chat-emoji-rocket,
+  .chat-emoji-spin,
+  .chat-gift-float,
+  .chat-gift-shimmer {
+    animation: none !important;
+  }
+  .vip-gold-text {
+    background-position: 50% 50%;
+  }
+}
+
+/* Animated chat emojis */
+@keyframes chat-emoji-bounce {
+  0%, 100% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-4px) scale(1.1); }
+}
+
+@keyframes chat-emoji-wiggle {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-12deg) scale(1.08); }
+  75% { transform: rotate(12deg) scale(1.08); }
+}
+
+@keyframes chat-emoji-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.22); }
+}
+
+@keyframes chat-emoji-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes chat-emoji-rocket {
+  0%, 100% { transform: translate(0, 0) rotate(0deg); }
+  50% { transform: translate(2px, -4px) rotate(-6deg) scale(1.1); }
+}
+
+@keyframes chat-emoji-spin {
+  0% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(180deg) scale(1.08); }
+  100% { transform: rotate(360deg) scale(1); }
+}
+
+/* VIP / Admin animated gift cards */
+@keyframes chat-gift-float {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-5px) scale(1.07); }
+}
+
+@keyframes chat-gift-shimmer {
+  0% { background-position: 200% 50%; }
+  100% { background-position: -200% 50%; }
+}
+
+.chat-emoji-bounce {
+  display: inline-block;
+  animation: chat-emoji-bounce 1.3s ease-in-out infinite;
+}
+
+.chat-emoji-wiggle {
+  display: inline-block;
+  animation: chat-emoji-wiggle 1.2s ease-in-out infinite;
+}
+
+.chat-emoji-pulse {
+  display: inline-block;
+  animation: chat-emoji-pulse 1.15s ease-in-out infinite;
+}
+
+.chat-emoji-float {
+  display: inline-block;
+  animation: chat-emoji-float 1.8s ease-in-out infinite;
+}
+
+.chat-emoji-rocket {
+  display: inline-block;
+  animation: chat-emoji-rocket 1.4s ease-in-out infinite;
+}
+
+.chat-emoji-spin {
+  display: inline-block;
+  animation: chat-emoji-spin 2.8s linear infinite;
+}
+
+.chat-gift-float {
+  display: inline-flex;
+  animation: chat-gift-float 2.1s ease-in-out infinite;
+}
+
+.chat-gift-shimmer {
+  background-size: 220% 220%;
+  animation: chat-gift-shimmer 3.4s linear infinite;
+}
+
+/* Mobile-native safe-area, touch ergonomics & slide-up bottom-sheet motion */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@keyframes mobile-sheet-up {
+  from {
+    transform: translateY(100%);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-mobile-sheet {
+  animation: mobile-sheet-up 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mobile-sheet {
+    animation: none !important;
+  }
+}
+
+html[data-mobile-mode='true'] {
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
+}
+
+html[data-mobile-mode='true'] body {
+  overflow-x: hidden;
+  touch-action: manipulation;
+}
+
+

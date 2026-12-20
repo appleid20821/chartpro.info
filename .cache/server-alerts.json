@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "alerts": [],
+  "events": [
+    {
+      "id": "sevt_1797369827590_hvf7w",
+      "ownerHash": "57590fad1ad6fa05b9e2ef46c9b82205dded794aa6cbc3a7cb211298bc858a6f",
+      "alertId": "pa_diag_delivery_1",
+      "kind": "pine",
+      "pairLabel": "ETH / USDT",
+      "timeframe": "5s",
+      "targetPrice": 1400,
+      "triggeredPrice": 1405.04,
+      "signalSummary": "سیگنال خرید (BUY ▲) — Diag Alternate (Long)",
+      "message": "Diag test",
+      "triggeredAt": 1797369827590,
+      "deliverySummary": "سرور ۲۴/۷ · MEXC (مستقیم) ✕: خطای صرافی MEXC (کد 500): Internal error. Please try again."
+    },
+    {
+      "id": "sevt_1797369808227_u3g1p",
+      "ownerHash": "94cfaeef3745225314f0e4674225032e04be02a08e02beda9f4d001a2323cbe6",
+      "alertId": "pa_diag_verify_live_1",
+      "kind": "pine",
+      "pairLabel": "ETH / USDT",
+      "timeframe": "5s",
+      "targetPrice": 1400,
+      "triggeredPrice": 1405.23,
+      "signalSummary": "سیگنال خرید (BUY ▲) — Diag Alternate (Long)",
+      "message": "Diag test",
+      "triggeredAt": 1797369808227,
+      "deliverySummary": "سرور ۲۴/۷ · MEXC (مستقیم) ✕: خطای صرافی MEXC (کد 500): Internal error. Please try again."
+    }
+  ]
+}
