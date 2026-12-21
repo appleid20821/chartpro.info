@@ -129,12 +129,70 @@ export interface EntryCandleFilterRule {
   direction: EntryCandleDirection;
 }
 
+export interface PostSlCooldownFilter {
+  enabled: boolean;
+  consecutiveSlCount: number; // 1..10
+  cooldownBars: number; // 1..200
+}
+
+export interface AtrVolatilityFilter {
+  enabled: boolean;
+  period: number; // 2..200
+  minAtrPct: number; // 0 = off
+  maxAtrPct: number; // 0 = off
+}
+
+export interface VolumeRatioFilter {
+  enabled: boolean;
+  maPeriod: number; // 2..200
+  minRatio: number; // 0 = off
+  maxRatio: number; // 0 = off
+}
+
+export interface SessionTimeFilter {
+  enabled: boolean;
+  mode: 'block' | 'allow';
+  hoursUtc: number[]; // 0..23
+  daysUtc: number[]; // 0=Sun..6=Sat
+}
+
+export type TrendEmaRelationMode = 'with_trend' | 'counter_trend';
+
+export interface TrendAdxFilter {
+  enabled: boolean;
+  emaEnabled: boolean;
+  emaPeriod: number; // 5..500
+  emaMode: TrendEmaRelationMode;
+  adxEnabled: boolean;
+  adxPeriod: number; // 2..100
+  minAdx: number; // 0 = off
+  maxAdx: number; // 0 = off
+}
+
+export interface EntryFiltersConfig {
+  postSlCooldown?: PostSlCooldownFilter;
+  atrVolatility?: AtrVolatilityFilter;
+  volumeRatio?: VolumeRatioFilter;
+  sessionTime?: SessionTimeFilter;
+  trendAdx?: TrendAdxFilter;
+}
+
+export interface FilteredEntryBreakdown {
+  candleSize: number;
+  postSlCooldown: number;
+  atrVolatility: number;
+  volumeRatio: number;
+  sessionTime: number;
+  trendAdx: number;
+}
+
 export interface BacktestSettings {
   initialCapital: number;
   positionSizePct: number; // % of initial capital per trade
   positionSizeMode?: PositionSizeMode; // 'percent' (% of initial capital) or 'fixed_usd' (fixed USDT per trade)
   positionSizeUsd?: number; // fixed dollar stake per trade when positionSizeMode === 'fixed_usd'
   compoundProfit?: boolean; // when fixed_usd: reinvest realized profits into each trade size
+  compoundProfitPct?: number; // 1..100% of realized profit reinvested when compoundProfit is true (default 100)
   commissionPct: number; // per side, e.g. 0.05 = 0.05%
   stopLossPct: number; // 0 = disabled
   takeProfitPct: number; // 0 = disabled
@@ -168,6 +226,8 @@ export interface BacktestSettings {
   maxEntryCandleDirection?: EntryCandleDirection; // legacy single-rule fallback
   entryCandleFilterRules?: EntryCandleFilterRule[]; // simultaneous multi-rule list
   entryCandleFilterLogic?: EntryCandleFilterLogic; // 'any' (OR, default) | 'all' (AND)
+  // Pro Entry Filters suite (Post-SL Cooldown, ATR Volatility, Volume Ratio, Session/Time, EMA Trend & ADX)
+  entryFilters?: EntryFiltersConfig;
 }
 
 export interface PlotLine {
@@ -276,6 +336,7 @@ export interface BacktestMetrics {
   liquidationCount?: number;
   totalLiquidatedLoss?: number;
   filteredEntryCount?: number;
+  filteredEntryBreakdown?: FilteredEntryBreakdown;
 }
 
 export interface BacktestResult {

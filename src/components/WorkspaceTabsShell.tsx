@@ -29,6 +29,7 @@ import {
 import { SiteThemeModal } from './SiteThemeModal';
 import { MasterBackupModal } from './MasterBackupModal';
 import { MobileTabsSheet } from './MobileSheets';
+import { CornerIptvPlayer } from './CornerIptvPlayer';
 import { useViewportMode } from '../lib/mobileDetect';
 import {
   cloneProfileSnapshot,
@@ -38,17 +39,26 @@ import {
   type PageLayoutProfile,
   type TabPageController,
 } from '../lib/pageLayoutProfiles';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from '../lib/firebase';
 import {
+  apiDeleteServerMasterBackup,
+  apiGetServerMasterBackups,
+  apiRenameServerMasterBackup,
+  apiSaveServerMasterBackup,
   captureAllWorkspaceStorageEntries,
   computeMasterBackupSummary,
+  loadMasterBackupsOwnerEmail,
   loadMasterWorkspaceBackups,
   parseImportedMasterBackup,
   restoreAllWorkspaceStorageEntries,
+  saveMasterBackupsOwnerEmail,
   saveMasterWorkspaceBackups,
   type MasterBackupTabEntry,
   type MasterWorkspaceBackup,
   type TabFullLiveSnapshot,
 } from '../lib/masterWorkspaceBackup';
+import type { PriceAlert } from '../lib/priceAlerts';
 
 type TabUnreadNotice = 'completed' | 'alert' | null;
 
@@ -57,6 +67,7 @@ interface WorkspaceTabItem {
   tabScopeId: string;
   orderNumber: number;
   customTitle: string | null;
+  alertId?: string | null;
   isSleeping: boolean;
   unreadNotice: TabUnreadNotice;
   seed: WorkspaceTabSeed | null;
@@ -73,6 +84,7 @@ interface PersistedTabsPayload {
     tabScopeId?: string;
     orderNumber: number;
     customTitle: string | null;
+    alertId?: string | null;
     isSleeping: boolean;
     seed: WorkspaceTabSeed | null;
     appearanceOverride?: SiteAppearanceConfig | null;
@@ -153,6 +165,7 @@ function loadInitialTabsState(): {
               : t.id,
         orderNumber: typeof t.orderNumber === 'number' && t.orderNumber > 0 ? t.orderNumber : idx + 1,
         customTitle: typeof t.customTitle === 'string' && t.customTitle.trim() ? t.customTitle.slice(0, 40) : null,
+        alertId: typeof t.alertId === 'string' && t.alertId.trim() ? t.alertId.trim().slice(0, 80) : null,
         isSleeping: Boolean(t.isSleeping),
         unreadNotice: null,
         seed: t.seed && typeof t.seed === 'object' ? t.seed : null,
@@ -214,9 +227,28 @@ export const WorkspaceTabsShell: React.FC = () => {
   const [appearance, setAppearance] = useState<SiteAppearanceConfig>(() => loadSiteAppearance());
   const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
   const [isMasterBackupModalOpen, setIsMasterBackupModalOpen] = useState(false);
+  const [isIptvOpen, setIsIptvOpen] = useState(false);
   const [masterBackups, setMasterBackups] = useState<MasterWorkspaceBackup[]>(() =>
     loadMasterWorkspaceBackups()
   );
+  const [masterCloudState, setMasterCloudState] = useState<{
+    authenticated: boolean;
+    email: string | null;
+    loading: boolean;
+  }>({
+    authenticated: false,
+    email: null,
+    loading: false,
+  });
+  const masterCloudAuthRef = useRef<{ authenticated: boolean; email: string | null }>({
+    authenticated: false,
+    email: null,
+  });
+  const masterBackupsRef = useRef<MasterWorkspaceBackup[]>(masterBackups);
+  useEffect(() => {
+    masterBackupsRef.current = masterBackups;
+  }, [masterBackups]);
+  const legacyMigratedOwnerRef = useRef<string | null>(null);
   const [restoreEpoch, setRestoreEpoch] = useState(0);
   const [pendingLiveRestores, setPendingLiveRestores] = useState<
     Record<string, TabFullLiveSnapshot>
@@ -250,6 +282,85 @@ export const WorkspaceTabsShell: React.FC = () => {
     freeMaxTabs: DEFAULT_FREE_TAB_LIMIT,
     vipMaxTabs: DEFAULT_VIP_TAB_LIMIT,
   });
+
+  // Sync user's Global Save (Master Backups) with the server so logging in from any device restores them immediately
+  const syncMasterBackupsFromServer = useCallback(async () => {
+    setMasterCloudState((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await apiGetServerMasterBackups();
+      masterCloudAuthRef.current = { authenticated: res.authenticated, email: res.email };
+      setMasterCloudState({
+        authenticated: res.authenticated,
+        email: res.email,
+        loading: false,
+      });
+
+      if (!res.authenticated || !res.email) {
+        return;
+      }
+
+      const serverEmail = res.email.toLowerCase();
+      const storedOwner = loadMasterBackupsOwnerEmail();
+      const localList = masterBackupsRef.current;
+      const serverList = res.backups;
+
+      // Auto-migrate legacy pre-cloud local backups to the server the first time this account syncs on this browser
+      if (!storedOwner && localList.length > 0 && legacyMigratedOwnerRef.current !== serverEmail) {
+        legacyMigratedOwnerRef.current = serverEmail;
+        const byId = new Map<string, MasterWorkspaceBackup>();
+        for (const sb of serverList) byId.set(sb.id, sb);
+
+        const toUpload: MasterWorkspaceBackup[] = [];
+        for (const lb of localList) {
+          const existing = byId.get(lb.id);
+          if (!existing || lb.updatedAt > existing.updatedAt) {
+            byId.set(lb.id, lb);
+            toUpload.push(lb);
+          }
+        }
+
+        const merged = Array.from(byId.values())
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 20);
+        setMasterBackups(merged);
+        saveMasterWorkspaceBackups(merged);
+        saveMasterBackupsOwnerEmail(serverEmail);
+
+        for (const item of toUpload.slice(0, 20)) {
+          await apiSaveServerMasterBackup(item);
+        }
+        return;
+      }
+
+      // Server list is authoritative for this account across all devices
+      saveMasterBackupsOwnerEmail(serverEmail);
+      setMasterBackups(serverList);
+      saveMasterWorkspaceBackups(serverList);
+    } catch {
+      setMasterCloudState((prev) => ({ ...prev, loading: false }));
+    }
+  }, []);
+
+  // Re-sync whenever Firebase Auth state changes (login/logout) or on initial mount
+  useEffect(() => {
+    void syncMasterBackupsFromServer();
+    const unsub = onAuthStateChanged(auth, () => {
+      void syncMasterBackupsFromServer();
+    });
+    return () => unsub();
+  }, [syncMasterBackupsFromServer]);
+
+  // Re-sync when server-session / admin login status changes
+  useEffect(() => {
+    void syncMasterBackupsFromServer();
+  }, [accessInfo.isGuest, accessInfo.isAdmin, accessInfo.hasPremium, syncMasterBackupsFromServer]);
+
+  // Refresh from server whenever the user opens the Global Save modal
+  useEffect(() => {
+    if (isMasterBackupModalOpen) {
+      void syncMasterBackupsFromServer();
+    }
+  }, [isMasterBackupModalOpen, syncMasterBackupsFromServer]);
   const [limitNotice, setLimitNotice] = useState<{
     message: string;
     canUpgrade: boolean;
@@ -311,6 +422,7 @@ export const WorkspaceTabsShell: React.FC = () => {
             tabScopeId: t.tabScopeId,
             orderNumber: t.orderNumber,
             customTitle: t.customTitle,
+            alertId: t.alertId ?? null,
             isSleeping: t.isSleeping,
             seed: t.seed,
             appearanceOverride: t.appearanceOverride,
@@ -517,7 +629,9 @@ export const WorkspaceTabsShell: React.FC = () => {
   );
 
   const handleSaveNewMasterBackup = useCallback(
-    (rawName: string): { ok: boolean; name: string } => {
+    async (
+      rawName: string
+    ): Promise<{ ok: boolean; name: string; savedToServer?: boolean; error?: string }> => {
       const now = Date.now();
       let defaultName = `بکاپ کامل ${masterBackups.length + 1}`;
       try {
@@ -534,26 +648,54 @@ export const WorkspaceTabsShell: React.FC = () => {
       const id = `mbk_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
       const record = buildMasterBackupRecord(id, finalName, now);
       const next = [record, ...masterBackups].slice(0, 20);
-      const ok = saveMasterWorkspaceBackups(next);
+      const localOk = saveMasterWorkspaceBackups(next);
+
+      let savedToServer = false;
+      let serverError: string | undefined;
+      if (masterCloudAuthRef.current.authenticated || !accessInfo.isGuest || Boolean(auth.currentUser)) {
+        const srv = await apiSaveServerMasterBackup(record);
+        savedToServer = srv.ok;
+        serverError = srv.error;
+        if (srv.ok) {
+          masterCloudAuthRef.current.authenticated = true;
+          if (masterCloudAuthRef.current.email) {
+            saveMasterBackupsOwnerEmail(masterCloudAuthRef.current.email);
+          }
+        }
+      }
+
+      const ok = savedToServer || localOk;
       if (ok) {
         setMasterBackups(next);
       }
-      return { ok, name: finalName };
+      return { ok, name: finalName, savedToServer, error: !ok ? serverError : undefined };
     },
-    [buildMasterBackupRecord, masterBackups]
+    [buildMasterBackupRecord, masterBackups, accessInfo.isGuest]
   );
 
   const handleOverwriteMasterBackup = useCallback(
-    (backupId: string): boolean => {
+    async (
+      backupId: string
+    ): Promise<{ ok: boolean; savedToServer?: boolean; error?: string }> => {
       const existing = masterBackups.find((b) => b.id === backupId);
-      if (!existing) return false;
+      if (!existing) return { ok: false, error: 'بکاپ مورد نظر پیدا نشد.' };
       const updated = buildMasterBackupRecord(existing.id, existing.name, existing.createdAt);
       const next = masterBackups.map((b) => (b.id === backupId ? updated : b));
-      const ok = saveMasterWorkspaceBackups(next);
+      const localOk = saveMasterWorkspaceBackups(next);
+
+      let savedToServer = false;
+      let serverError: string | undefined;
+      if (masterCloudAuthRef.current.authenticated || !accessInfo.isGuest || Boolean(auth.currentUser)) {
+        const srv = await apiSaveServerMasterBackup(updated);
+        savedToServer = srv.ok;
+        serverError = srv.error;
+      }
+
+      const ok = savedToServer || localOk;
       if (ok) setMasterBackups(next);
-      return ok;
+      return { ok, savedToServer, error: !ok ? serverError : undefined };
     },
-    [buildMasterBackupRecord, masterBackups]
+    [buildMasterBackupRecord, masterBackups, accessInfo.isGuest]
   );
 
   const applyMasterBackupRecord = useCallback((backup: MasterWorkspaceBackup): boolean => {
@@ -636,28 +778,41 @@ export const WorkspaceTabsShell: React.FC = () => {
     [masterBackups, applyMasterBackupRecord]
   );
 
-  const handleRenameMasterBackup = useCallback((backupId: string, nextName: string) => {
-    const cleaned = nextName.trim().slice(0, 60);
-    if (!cleaned) return;
-    setMasterBackups((prev) => {
-      const next = prev.map((b) =>
-        b.id === backupId ? { ...b, name: cleaned, updatedAt: Date.now() } : b
-      );
-      saveMasterWorkspaceBackups(next);
-      return next;
-    });
-  }, []);
+  const handleRenameMasterBackup = useCallback(
+    async (backupId: string, nextName: string) => {
+      const cleaned = nextName.trim().slice(0, 60);
+      if (!cleaned) return;
+      const now = Date.now();
+      setMasterBackups((prev) => {
+        const next = prev.map((b) =>
+          b.id === backupId ? { ...b, name: cleaned, updatedAt: now } : b
+        );
+        saveMasterWorkspaceBackups(next);
+        return next;
+      });
+      if (masterCloudAuthRef.current.authenticated || !accessInfo.isGuest || Boolean(auth.currentUser)) {
+        await apiRenameServerMasterBackup(backupId, cleaned);
+      }
+    },
+    [accessInfo.isGuest]
+  );
 
-  const handleDeleteMasterBackup = useCallback((backupId: string) => {
-    setMasterBackups((prev) => {
-      const next = prev.filter((b) => b.id !== backupId);
-      saveMasterWorkspaceBackups(next);
-      return next;
-    });
-  }, []);
+  const handleDeleteMasterBackup = useCallback(
+    async (backupId: string) => {
+      setMasterBackups((prev) => {
+        const next = prev.filter((b) => b.id !== backupId);
+        saveMasterWorkspaceBackups(next);
+        return next;
+      });
+      if (masterCloudAuthRef.current.authenticated || !accessInfo.isGuest || Boolean(auth.currentUser)) {
+        await apiDeleteServerMasterBackup(backupId);
+      }
+    },
+    [accessInfo.isGuest]
+  );
 
   const handleImportMasterBackupFile = useCallback(
-    (jsonText: string): { ok: boolean; message: string } => {
+    async (jsonText: string): Promise<{ ok: boolean; message: string }> => {
       const parsed = parseImportedMasterBackup(jsonText);
       if (!parsed) {
         return { ok: false, message: 'فایل انتخاب‌شده یک بکاپ معتبر نیست.' };
@@ -665,12 +820,21 @@ export const WorkspaceTabsShell: React.FC = () => {
       const next = [parsed, ...masterBackups].slice(0, 20);
       saveMasterWorkspaceBackups(next);
       setMasterBackups(next);
+
+      let savedToServer = false;
+      if (masterCloudAuthRef.current.authenticated || !accessInfo.isGuest || Boolean(auth.currentUser)) {
+        const srv = await apiSaveServerMasterBackup(parsed);
+        savedToServer = srv.ok;
+      }
+
       return {
         ok: true,
-        message: `بکاپ «${parsed.name}» وارد شد. برای اعمال کامل، روی «بازیابی کامل» کلیک کنید.`,
+        message: savedToServer
+          ? `بکاپ «${parsed.name}» وارد شد و روی سرور ذخیره گردید. برای اعمال کامل، روی «بازیابی کامل» کلیک کنید.`
+          : `بکاپ «${parsed.name}» وارد شد. برای اعمال کامل، روی «بازیابی کامل» کلیک کنید.`,
       };
     },
-    [masterBackups]
+    [masterBackups, accessInfo.isGuest]
   );
 
   const handleToggleDark = useCallback(() => {
@@ -810,6 +974,105 @@ export const WorkspaceTabsShell: React.FC = () => {
       setActiveTabId(created.id);
     },
     [maxTabs, tabs.length, showLimitExceededNotice, appearance]
+  );
+
+  const handleOpenAlertInNewTab = useCallback(
+    (alert: PriceAlert, resolvedSnapshot?: TabFullLiveSnapshot | null) => {
+      // If a tab for this alert is already open, focus & wake it immediately
+      const existing = tabs.find((t) => t.alertId === alert.id);
+      if (existing) {
+        setActiveTabId(existing.id);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === existing.id ? { ...t, isSleeping: false, unreadNotice: null } : t
+          )
+        );
+        return;
+      }
+
+      if (Number.isFinite(maxTabs) && tabs.length >= maxTabs) {
+        showLimitExceededNotice();
+        return;
+      }
+      setLimitNotice(null);
+
+      const cleanLiveSnapshot: TabFullLiveSnapshot | null = resolvedSnapshot
+        ? {
+            ...resolvedSnapshot,
+            activePair: { ...resolvedSnapshot.activePair },
+            settings: { ...resolvedSnapshot.settings },
+            activeIndicators: Array.isArray(resolvedSnapshot.activeIndicators)
+              ? resolvedSnapshot.activeIndicators.map((ind) => ({
+                  ...ind,
+                  params: { ...ind.params },
+                }))
+              : [],
+            openWindows: {
+              isFloatingPineOpen: false,
+              isFloatingStrategySettingsOpen: false,
+              isFloatingScriptCatalogOpen: false,
+              isPriceAlertModalOpen: false,
+              isChartStyleModalOpen: false,
+              isIndicatorsModalOpen: false,
+              floatingSettingsId: null,
+              isTrendingOpen: false,
+              isDexPlusOpen: false,
+              isChatModalOpen: false,
+              isProfilesModalOpen: false,
+            },
+          }
+        : null;
+
+      const pairParts = (alert.pairLabel || 'ETH / USDT').split('/').map((s) => s.trim());
+      const fallbackBase = pairParts[0] || alert.symbol || 'ETH';
+      const fallbackQuote = pairParts[1] || 'USDT';
+
+      const seed: WorkspaceTabSeed = cleanLiveSnapshot
+        ? {
+            activePair: { ...cleanLiveSnapshot.activePair },
+            timeframe: cleanLiveSnapshot.timeframe,
+            historyLimit: cleanLiveSnapshot.historyLimit,
+            script: cleanLiveSnapshot.script,
+            settings: { ...cleanLiveSnapshot.settings },
+          }
+        : {
+            activePair: {
+              id: alert.pairId,
+              displayPair: alert.pairLabel,
+              baseSymbol: fallbackBase,
+              quoteSymbol: fallbackQuote,
+              marketType: alert.marketType,
+              symbol: alert.symbol,
+              chainId: alert.chainId,
+              pairAddress: alert.pairAddress,
+            },
+            timeframe: alert.timeframe || '15m',
+            historyLimit: 1000,
+            script: alert.pineScript,
+            settings: alert.pineBacktestSettings,
+          };
+
+      const titleBase = (alert.pineName || alert.pairLabel || 'آلارم').trim();
+      const customTitle = `🔔 ${titleBase}`.slice(0, 40);
+      const created = createTabItem(
+        nextOrderRef.current++,
+        seed,
+        customTitle,
+        { ...appearance },
+        null
+      );
+      created.alertId = alert.id;
+
+      if (cleanLiveSnapshot) {
+        setPendingLiveRestores((prev) => ({
+          ...prev,
+          [created.id]: cleanLiveSnapshot,
+        }));
+      }
+      setTabs((prev) => [...prev, created]);
+      setActiveTabId(created.id);
+    },
+    [tabs, maxTabs, showLimitExceededNotice, appearance]
   );
 
   const handleSelectTab = useCallback((tabId: string) => {
@@ -1333,6 +1596,9 @@ export const WorkspaceTabsShell: React.FC = () => {
                 onAccessStatusChange={handleAccessStatusChange}
                 externalUpgradeTrigger={externalUpgradeTrigger}
                 registerTabPageController={registerTabPageController}
+                isIptvOpen={isIptvOpen}
+                onToggleIptv={() => setIsIptvOpen((v) => !v)}
+                onOpenAlertInNewTab={handleOpenAlertInNewTab}
               />
             </div>
           );
@@ -1366,6 +1632,10 @@ export const WorkspaceTabsShell: React.FC = () => {
         onClose={() => setIsMasterBackupModalOpen(false)}
         backups={masterBackups}
         activeTabsCount={tabs.length}
+        cloudAuthenticated={masterCloudState.authenticated}
+        cloudEmail={masterCloudState.email}
+        isSyncingCloud={masterCloudState.loading}
+        onRefreshCloud={() => void syncMasterBackupsFromServer()}
         onSaveNewBackup={handleSaveNewMasterBackup}
         onOverwriteBackup={handleOverwriteMasterBackup}
         onRestoreBackup={handleRestoreMasterBackup}
@@ -1402,6 +1672,13 @@ export const WorkspaceTabsShell: React.FC = () => {
         }}
         onToggleSleepTab={handleToggleSleepTab}
         onCloseTab={handleCloseTab}
+      />
+
+      {/* Lightweight Corner IPTV Web Player (server-proxied streams, persists across tabs) */}
+      <CornerIptvPlayer
+        isOpen={isIptvOpen}
+        onClose={() => setIsIptvOpen(false)}
+        isDark={getSiteThemeById(activeAppearance.themeId).mode === 'dark'}
       />
     </div>
   );

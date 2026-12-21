@@ -44,7 +44,9 @@ import {
   type SavedPineScript,
 } from '../lib/userStorage';
 import { EntryCandleFilterControl } from './EntryCandleFilterControl';
+import { EntryFiltersSuite } from './EntryFiltersSuite';
 import { EquityChart } from './EquityChart';
+import { CompoundPctInput } from './CompoundPctInput';
 import { BacktestSummaryTab } from './BacktestSummaryTab';
 import { VipBadge } from './VipBadge';
 import type { PineCatalogScript } from '../types/access';
@@ -1561,29 +1563,80 @@ export function StrategyPanel({
                       />
                     </label>
 
-                    <label
-                      className={`flex items-start justify-between gap-2 p-2.5 rounded-md border border-emerald-500/25 bg-emerald-500/5 ${
-                        isGuestLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                    <div
+                      className={`p-2.5 rounded-md border border-emerald-500/25 bg-emerald-500/5 space-y-2 ${
+                        isGuestLocked ? 'opacity-60' : ''
                       }`}
                     >
-                      <div className="space-y-0.5">
-                        <span className="block text-xs font-medium text-slate-800 dark:text-slate-100">
-                          سود مرکب (Compound Profit)
-                        </span>
-                        <span className="block text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          سود خالص کسب‌شده به‌صورت خودکار به مبلغ ثابت هر معامله اضافه می‌شود
-                        </span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        disabled={isGuestLocked}
-                        checked={Boolean(settings.compoundProfit)}
-                        onChange={(e) =>
-                          onSettingsChange({ ...settings, compoundProfit: e.target.checked })
-                        }
-                        className="w-4 h-4 mt-0.5 accent-emerald-600 rounded shrink-0 disabled:cursor-not-allowed"
-                      />
-                    </label>
+                      <label
+                        className={`flex items-start justify-between gap-2 ${
+                          isGuestLocked ? 'cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      >
+                        <div className="space-y-0.5">
+                          <span className="block text-xs font-medium text-slate-800 dark:text-slate-100">
+                            سود مرکب (Compound Profit)
+                          </span>
+                          <span className="block text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                            درصد دلخواه (۱ تا ۱۰۰٪) از سود خالص کسب‌شده به‌صورت خودکار به مبلغ ثابت هر معامله اضافه می‌شود
+                          </span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          disabled={isGuestLocked}
+                          checked={Boolean(settings.compoundProfit)}
+                          onChange={(e) =>
+                            onSettingsChange({
+                              ...settings,
+                              compoundProfit: e.target.checked,
+                              compoundProfitPct: settings.compoundProfitPct ?? 100,
+                            })
+                          }
+                          className="w-4 h-4 mt-0.5 accent-emerald-600 rounded shrink-0 disabled:cursor-not-allowed"
+                        />
+                      </label>
+
+                      {Boolean(settings.compoundProfit) && (
+                        <div className="pt-2 border-t border-emerald-500/20 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] font-medium text-slate-700 dark:text-emerald-200/90">
+                              درصد کامپاند (۱ تا ۱۰۰٪):
+                            </span>
+                            <CompoundPctInput
+                              value={settings.compoundProfitPct ?? 100}
+                              onChange={(pct) =>
+                                onSettingsChange({ ...settings, compoundProfitPct: pct })
+                              }
+                              disabled={isGuestLocked}
+                              themeMode="tailwind"
+                              size="sm"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {([10, 25, 50, 75, 100] as const).map((pct) => {
+                              const active = (settings.compoundProfitPct ?? 100) === pct;
+                              return (
+                                <button
+                                  key={pct}
+                                  type="button"
+                                  disabled={isGuestLocked}
+                                  onClick={() =>
+                                    onSettingsChange({ ...settings, compoundProfitPct: pct })
+                                  }
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold transition-colors disabled:cursor-not-allowed ${
+                                    active
+                                      ? 'border-emerald-500 bg-emerald-500/20 text-emerald-700 dark:text-emerald-200'
+                                      : 'border-slate-200 dark:border-[#1E2636] bg-white/80 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-400 hover:border-emerald-500/50 hover:text-slate-900 dark:hover:text-slate-200'
+                                  }`}
+                                >
+                                  {pct}%
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1770,7 +1823,19 @@ export function StrategyPanel({
             <EntryCandleFilterControl
               settings={settings}
               onSettingsChange={onSettingsChange}
-              filteredCount={result?.metrics.filteredEntryCount ?? 0}
+              filteredCount={
+                result?.metrics.filteredEntryBreakdown?.candleSize ??
+                result?.metrics.filteredEntryCount ??
+                0
+              }
+              showFilteredCount={Boolean(result && !result.error)}
+              disabled={isGuestLocked}
+            />
+
+            <EntryFiltersSuite
+              settings={settings}
+              onSettingsChange={onSettingsChange}
+              breakdown={result?.metrics.filteredEntryBreakdown}
               showFilteredCount={Boolean(result && !result.error)}
               disabled={isGuestLocked}
             />

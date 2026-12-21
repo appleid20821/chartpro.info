@@ -1,6 +1,21 @@
+import type {
+  SiteFeatureAccessMode,
+  SiteFeatureCategory,
+  SiteFeatureId,
+  UserFeatureOverridesMap,
+} from './access';
+
 export type ChatRole = 'admin' | 'vip' | 'member' | 'guest';
 
 export type ChatRoomAccess = 'public' | 'vip' | 'admin';
+
+export interface ChatFeatureCatalogItem {
+  id: SiteFeatureId;
+  label: string;
+  description: string;
+  category: SiteFeatureCategory;
+  globalAccess: SiteFeatureAccessMode;
+}
 
 export interface ChatRoom {
   id: string;
@@ -87,6 +102,7 @@ export interface ChatDirectoryUser {
   kickedUntilMs: number | null;
   permanentKick: boolean;
   kickReason: string;
+  featureOverrides?: UserFeatureOverridesMap;
 }
 
 export interface ChatOnlineUser {
@@ -103,6 +119,7 @@ export interface ChatHistoryEntry {
     | 'kick'
     | 'unkick'
     | 'tier_change'
+    | 'feature_override'
     | 'file_upload'
     | 'message_deleted'
     | 'room_created'
@@ -132,6 +149,7 @@ export interface ChatMeProfile {
 export interface ChatBootstrapPayload {
   chatEnabled: boolean;
   chatVipOnly: boolean;
+  chatAllowed?: boolean;
   me: ChatMeProfile;
   rooms: ChatRoom[];
   dms: ChatDmThread[];
@@ -140,5 +158,7 @@ export interface ChatBootstrapPayload {
   onlineUsers: ChatOnlineUser[];
   adminFiles: ChatFileMeta[];
   supportThreads?: ChatGuestSupportThread[];
+  featureCatalog?: ChatFeatureCatalogItem[];
+  wsTicket?: string;
   retentionDays: number;
 }

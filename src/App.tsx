@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { SiteLayoutId } from './lib/siteTheme';
 import { serializeEntryCandleFilterSig } from './lib/entryCandleFilter';
+import { serializeEntryFiltersSig } from './lib/entryFilters';
 import {
   buildPresetDockState,
   ModularWorkspace,
@@ -49,6 +50,7 @@ import {
   Shield,
   SlidersHorizontal,
   Sun,
+  Tv,
   Wallet,
   X,
 } from 'lucide-react';
@@ -106,6 +108,7 @@ import {
   computePositionPnl,
   getTradingExchangeShortName,
   loadTradingBook,
+  mergeTradeHistoryRecords,
   saveTradingBook,
   useRealtimeBookPrices,
   type ClosedTradeRecord,
@@ -157,9 +160,12 @@ import {
   requestBrowserNotificationPermission,
   saveAlertChannels,
   savePriceAlerts,
+  syncClearTradeHistory,
   syncCreateServerAlert,
   syncDeleteServerAlert,
+  syncFetchAlertSnapshot,
   syncFetchServerAlerts,
+  syncRecordTradeHistory,
   syncUpdateServerAlert,
   syncUpdateServerChannels,
   triggerBrowserNotification,
@@ -303,6 +309,7 @@ const DEFAULT_SETTINGS: BacktestSettings = {
   positionSizePct: 100,
   positionSizeUsd: 1000,
   compoundProfit: false,
+  compoundProfitPct: 100,
   commissionPct: 0.05,
   stopLossPct: 2.5,
   takeProfitPct: 5,
@@ -433,7 +440,7 @@ export interface WorkspaceTabSeed {
   timeframe: Timeframe;
   historyLimit?: number;
   script?: string;
-  settings?: BacktestSettings;
+  settings?: Partial<BacktestSettings>;
 }
 
 export interface AppWorkspaceProps {
@@ -460,6 +467,9 @@ export interface AppWorkspaceProps {
   onOpenMobileTheme?: () => void;
   onOpenMobileMasterBackup?: () => void;
   onSwitchToDesktop?: () => void;
+  isIptvOpen?: boolean;
+  onToggleIptv?: () => void;
+  onOpenAlertInNewTab?: (alert: PriceAlert, resolvedSnapshot?: TabFullLiveSnapshot | null) => void;
 }
 
 export default function App({
@@ -486,6 +496,9 @@ export default function App({
   onOpenMobileTheme,
   onOpenMobileMasterBackup,
   onSwitchToDesktop,
+  isIptvOpen = false,
+  onToggleIptv,
+  onOpenAlertInNewTab,
 }: AppWorkspaceProps = {}) {
   const hasInitialSeedRef = useRef<boolean>(Boolean(initialTabSeed || initialLiveRestore));
   const {
@@ -795,6 +808,25 @@ export default function App({
       if (cancelled || !resp || !resp.ok) return;
       setServerWorkerActive(Boolean(resp.workerRunning));
 
+      if (Array.isArray(resp.tradeHistory) && resp.tradeHistory.length > 0) {
+        const srvHistory = resp.tradeHistory;
+        setTradingBook((prev) => {
+          const merged = mergeTradeHistoryRecords(prev.history, srvHistory, 150);
+          const unchanged =
+            merged.length === prev.history.length &&
+            merged.every(
+              (item, idx) =>
+                prev.history[idx] &&
+                prev.history[idx].id === item.id &&
+                prev.history[idx].closedAt === item.closedAt &&
+                prev.history[idx].realizedPnlUsd === item.realizedPnlUsd &&
+                prev.history[idx].exchangePnlUsd === item.exchangePnlUsd
+            );
+          if (unchanged) return prev;
+          return { ...prev, history: merged };
+        });
+      }
+
       if (Array.isArray(resp.alerts) && resp.alerts.length > 0) {
         const byId = new Map(resp.alerts.map((s) => [s.id, s]));
         setPriceAlerts((prev) => {
@@ -827,6 +859,9 @@ export default function App({
               local.compoundRealizedPnlUsd !== srv.compoundRealizedPnlUsd ||
               (local.compoundOpenPosition?.openedAt ?? null) !== (srv.compoundOpenPosition?.openedAt ?? null) ||
               (typeof srv.hasExchange === 'boolean' && Boolean(local.channels.exchange) !== srv.hasExchange) ||
+              Boolean(local.hasChartSnapshot) !== Boolean(srv.hasChartSnapshot || local.chartSnapshot) ||
+              (Array.isArray(srv.exchangeTargets) &&
+                srv.exchangeTargets.length !== (local.exchangeTargets?.length ?? 0)) ||
               !local.serverSynced
             ) {
               changed = true;
@@ -841,6 +876,11 @@ export default function App({
                 lastCheckedAt: srv.lastCheckedAt ?? local.lastCheckedAt,
                 lastEvalError: srv.lastEvalError,
                 exchangePresetId: srv.exchangePresetId ?? local.exchangePresetId,
+                exchangeTargets:
+                  Array.isArray(srv.exchangeTargets) && srv.exchangeTargets.length > 0
+                    ? srv.exchangeTargets
+                    : local.exchangeTargets,
+                hasChartSnapshot: Boolean(srv.hasChartSnapshot || local.hasChartSnapshot || local.chartSnapshot),
                 exchangeOrderSize: srv.exchangeOrderSize ?? local.exchangeOrderSize,
                 exchangeBuyOrderType: srv.exchangeBuyOrderType ?? local.exchangeBuyOrderType,
                 exchangeSellOrderType: srv.exchangeSellOrderType ?? local.exchangeSellOrderType,
@@ -1771,6 +1811,17 @@ export default function App({
     [accessStatus?.featureGates]
   );
 
+  const isFeatureLocked = useCallback(
+    (featureId: SiteFeatureId): boolean => {
+      if (accessStatus?.isAdmin) return false;
+      const override = accessStatus?.featureOverrides?.[featureId];
+      if (override === 'allow') return false;
+      if (override === 'deny') return true;
+      return isFeatureVip(featureId) && !hasPremiumAccess;
+    },
+    [accessStatus?.isAdmin, accessStatus?.featureOverrides, isFeatureVip, hasPremiumAccess]
+  );
+
   // Periodically sync site feature gates & chat menu toggle (so timed VIP/Free changes take effect smoothly)
   useEffect(() => {
     const syncWhenVisible = () => {
@@ -1799,10 +1850,10 @@ export default function App({
       setIsTrendingOpen(false);
       setBacktestMode('chart');
     }
-    if (isFeatureVip('deep_history_3m') && (isGuest || !hasPremiumAccess) && historyLimit > 300000) {
+    if ((isGuest ? isFeatureVip('deep_history_3m') : isFeatureLocked('deep_history_3m')) && historyLimit > 300000) {
       setHistoryLimit(300000);
     }
-  }, [isGuest, hasPremiumAccess, historyLimit, isFeatureVip]);
+  }, [isGuest, historyLimit, isFeatureVip, isFeatureLocked]);
 
   // Sub-minute second candles (1s-45s) are supported on crypto CEX pairs; auto-fallback to 1m on DEX/Forex
   useEffect(() => {
@@ -1813,18 +1864,42 @@ export default function App({
 
   const requireFeatureAccess = useCallback(
     (featureId: SiteFeatureId, featureLabel: string): boolean => {
-      if (!isFeatureVip(featureId)) return true;
-      if (hasPremiumAccess) return true;
+      if (!isFeatureLocked(featureId)) return true;
+      if (accessStatus?.featureOverrides?.[featureId] === 'deny') {
+        setUpgradePromptFeature(`${featureLabel} (دسترسی شما به این امکان توسط مدیر سایت بسته شده است)`);
+        return false;
+      }
       setUpgradePromptFeature(featureLabel);
       return false;
     },
-    [isFeatureVip, hasPremiumAccess]
+    [isFeatureLocked, accessStatus?.featureOverrides]
   );
 
   // Multi-Chart Simultaneous Workspace (1 & 2 Free; 4, 8 & 16 VIP — click any pane to bind all controls, Pine, settings & reports)
-  const [multiChartLayout, setMultiChartLayout] = useState<ChartGridLayout>(1);
-  const [activePaneIndex, setActivePaneIndex] = useState<number>(0);
+  const [multiChartLayout, setMultiChartLayout] = useState<ChartGridLayout>(
+    () => (initialLiveRestore?.multiChartLayout as ChartGridLayout | undefined) ?? 1
+  );
+  const [activePaneIndex, setActivePaneIndex] = useState<number>(() => {
+    const layout = (initialLiveRestore?.multiChartLayout as ChartGridLayout | undefined) ?? 1;
+    const rawIdx = initialLiveRestore?.activePaneIndex ?? 0;
+    return Math.max(0, Math.min(layout - 1, Math.floor(rawIdx)));
+  });
   const [zoomedPaneIndex, setZoomedPaneIndex] = useState<number | null>(null);
+  const pendingRestoredMultiChartRef = useRef<{
+    layout: ChartGridLayout;
+    activePaneIndex?: number;
+    panes?: ChartPaneConfig[];
+    createdAt: number;
+  } | null>(
+    initialLiveRestore?.multiChartLayout
+      ? {
+          layout: initialLiveRestore.multiChartLayout as ChartGridLayout,
+          activePaneIndex: initialLiveRestore.activePaneIndex,
+          panes: initialLiveRestore.multiPanes,
+          createdAt: Date.now(),
+        }
+      : null
+  );
   const multiTileHeightsStorageKey = useMemo(
     () => (isLegacyTab ? 'ethlab_multi_tile_heights_v1' : `ethlab_multi_tile_heights_v1_${tabScopeId}`),
     [isLegacyTab, tabScopeId]
@@ -1970,7 +2045,7 @@ export default function App({
   useEffect(() => {
     if (!authReady) return;
     hydratedMultiScopeRef.current = null;
-    const loaded = loadMultiChartWorkspace(tabScopeKey, {
+    const baseSeed = {
       pair: activePair,
       timeframe,
       historyLimit,
@@ -1987,30 +2062,60 @@ export default function App({
       showForexSessions,
       chartStyle,
       selectedTimezone,
-    });
-    const safeLayout: ChartGridLayout =
-      loaded.layout > 2 && isFeatureVip('multi_chart_pro') && !hasPremiumAccess
-        ? 2
-        : loaded.layout;
-    const safeIdx = Math.max(0, Math.min(safeLayout - 1, loaded.activePaneIndex));
-    setMultiPanes(loaded.panes);
+    };
+    const loaded = loadMultiChartWorkspace(tabScopeKey, baseSeed);
+
+    const restored = pendingRestoredMultiChartRef.current;
+    const hasPendingRestore =
+      Boolean(restored) && Date.now() - (restored?.createdAt ?? 0) < 10_000;
+
+    const targetLayout: ChartGridLayout = hasPendingRestore && restored
+      ? restored.layout
+      : loaded.layout;
+    const targetPanes: ChartPaneConfig[] =
+      hasPendingRestore && restored && Array.isArray(restored.panes) && restored.panes.length > 0
+        ? ensureSixteenPanes(restored.panes, baseSeed)
+        : loaded.panes;
+    const rawTargetIdx =
+      hasPendingRestore && restored && typeof restored.activePaneIndex === 'number'
+        ? restored.activePaneIndex
+        : loaded.activePaneIndex;
+
+    // Only enforce VIP cap once accessStatus has actually loaded from the server
+    const shouldCapVip =
+      Boolean(accessStatus) &&
+      targetLayout > 2 &&
+      isFeatureLocked('multi_chart_pro');
+    const safeLayout: ChartGridLayout = shouldCapVip ? 2 : targetLayout;
+    const safeIdx = Math.max(0, Math.min(safeLayout - 1, Math.floor(rawTargetIdx)));
+
+    setMultiPanes(targetPanes);
     setMultiChartLayout(safeLayout);
     setActivePaneIndex(safeIdx);
     setZoomedPaneIndex(null);
+
+    if (hasPendingRestore) {
+      saveMultiChartWorkspace(tabScopeKey, {
+        layout: safeLayout,
+        activePaneIndex: safeIdx,
+        panes: targetPanes,
+      });
+    }
     hydratedMultiScopeRef.current = tabScopeKey;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, tabScopeKey]);
 
-  // Enforce VIP cap (>2 charts) if user loses premium access
+  // Enforce VIP cap (>2 charts) ONLY after auth & accessStatus finish loading
   useEffect(() => {
-    if (multiChartLayout > 2 && isFeatureVip('multi_chart_pro') && !hasPremiumAccess) {
+    if (!authReady || !accessStatus) return;
+    if (multiChartLayout > 2 && isFeatureLocked('multi_chart_pro')) {
       setMultiChartLayout(2);
       setZoomedPaneIndex(null);
       if (activePaneIndex >= 2) {
         setActivePaneIndex(0);
       }
     }
-  }, [multiChartLayout, activePaneIndex, isFeatureVip, hasPremiumAccess]);
+  }, [authReady, accessStatus, multiChartLayout, activePaneIndex, isFeatureLocked]);
 
   // Keep active pane's snapshot synchronized with all master workspace controls & persist per tab
   useEffect(() => {
@@ -2184,13 +2289,20 @@ export default function App({
       ) {
         return;
       }
+      pendingRestoredMultiChartRef.current = null;
       setZoomedPaneIndex(null);
       setMultiChartLayout(nextLayout);
+      const nextIdx = activePaneIndex >= nextLayout ? 0 : activePaneIndex;
+      saveMultiChartWorkspace(tabScopeKey, {
+        layout: nextLayout,
+        activePaneIndex: nextIdx,
+        panes: multiPanesRef.current,
+      });
       if (activePaneIndex >= nextLayout) {
         handleSelectMultiPane(0);
       }
     },
-    [requireFeatureAccess, activePaneIndex, handleSelectMultiPane]
+    [requireFeatureAccess, activePaneIndex, handleSelectMultiPane, tabScopeKey]
   );
 
   const handleSyncStrategyToAllPanes = useCallback(() => {
@@ -3128,6 +3240,7 @@ export default function App({
       settings.tradeDirection ?? (settings.allowShort === false ? 'long_only' : 'both'),
       settings.reverseSignals ? 1 : 0,
       serializeEntryCandleFilterSig(settings),
+      serializeEntryFiltersSig(settings),
     ].join('|');
     return `${tabScopeKey}:${activePair.id}:${timeframe}:${(hash >>> 0).toString(36)}:${riskSig}`;
   }, [tabScopeKey, activePair.id, timeframe, appliedScript, settings]);
@@ -4580,6 +4693,196 @@ export default function App({
     showTradeFeedback(true, `سفارش لیمیت ${toFill[0].order.pairLabel} با موفقیت پر شد و به پوزیشن باز تبدیل شد`);
   }, [realtimeQuotes, tradingBook.openOrders, showTradeFeedback]);
 
+  const realtimeQuotesRef = useRef(realtimeQuotes);
+  realtimeQuotesRef.current = realtimeQuotes;
+  const livePriceRef = useRef(livePrice);
+  livePriceRef.current = livePrice;
+  const activeTradeSymbolNormRef = useRef(activeTradeSymbol.replace(/[^A-Z0-9]/gi, '').toUpperCase());
+  activeTradeSymbolNormRef.current = activeTradeSymbol.replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  const syncedExchangeOnceRef = useRef<Set<string>>(new Set());
+  const recentManualCloseKeysRef = useRef<Map<string, number>>(new Map());
+
+  const markRecentManualClose = useCallback((exchange: string, symbol: string, side: 'long' | 'short') => {
+    const normSym = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const key = `${exchange}:${normSym}:${side}`;
+    recentManualCloseKeysRef.current.set(key, Date.now());
+  }, []);
+
+  const syncServerTradeHistorySoon = useCallback(() => {
+    if (!alertOwnerKey) return;
+    window.setTimeout(() => {
+      void syncFetchServerAlerts({ ownerKey: alertOwnerKey }).then((resp) => {
+        if (!resp || !resp.ok || !Array.isArray(resp.tradeHistory) || resp.tradeHistory.length === 0) return;
+        const srvHistory = resp.tradeHistory;
+        setTradingBook((prev) => {
+          const merged = mergeTradeHistoryRecords(prev.history, srvHistory, 150);
+          if (
+            merged.length === prev.history.length &&
+            merged.every((m, idx) => prev.history[idx]?.id === m.id)
+          ) {
+            return prev;
+          }
+          return { ...prev, history: merged };
+        });
+      });
+    }, 1_400);
+  }, [alertOwnerKey]);
+
+  const reconcileLiveExchangePositions = useCallback(
+    (params: {
+      exchange: LivePosition['exchange'];
+      executionMode: LivePosition['executionMode'];
+      prev: TradingBookState;
+      incomingRaw: LivePosition[];
+      ordersSynced: boolean;
+      incomingOrders: LiveOpenOrder[];
+    }): TradingBookState => {
+      const { exchange, executionMode, prev, incomingRaw, ordersSynced, incomingOrders } = params;
+      const isThisExchange = (item: { executionMode: string; exchange: string; marketMode: string }) =>
+        item.executionMode === executionMode && item.exchange === exchange && item.marketMode === 'futures';
+
+      const prevExchangePositions = prev.positions.filter(isThisExchange);
+      const keepOtherPositions = prev.positions.filter((p) => !isThisExchange(p));
+
+      const normSym = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const prevByKey = new Map<string, LivePosition>();
+      for (const p of prevExchangePositions) {
+        prevByKey.set(`${normSym(p.symbol)}:${p.side}`, p);
+      }
+
+      // Preserve siteEntryPrice from previous local open position when live snapshot refreshes
+      const livePositions: LivePosition[] = incomingRaw.map((p) => {
+        const matchedPrev = prevByKey.get(`${normSym(p.symbol)}:${p.side}`);
+        if (matchedPrev?.siteEntryPrice && !p.siteEntryPrice) {
+          return { ...p, siteEntryPrice: matchedPrev.siteEntryPrice };
+        }
+        return p;
+      });
+
+      const nextKeys = new Set(livePositions.map((p) => `${normSym(p.symbol)}:${p.side}`));
+      const newlyClosedTrades: ClosedTradeRecord[] = [];
+      const now = Date.now();
+
+      if (syncedExchangeOnceRef.current.has(exchange)) {
+        for (const oldPos of prevExchangePositions) {
+          const key = `${normSym(oldPos.symbol)}:${oldPos.side}`;
+          if (nextKeys.has(key)) continue;
+          const manualTs = recentManualCloseKeysRef.current.get(`${exchange}:${key}`);
+          if (manualTs && now - manualTs < 15_000) continue;
+
+          // Estimate live exit mark price for the disappeared exchange position
+          const symUp = oldPos.symbol.toUpperCase();
+          const symClean = normSym(oldPos.symbol);
+          const q = realtimeQuotesRef.current[symUp] ?? realtimeQuotesRef.current[symClean];
+          const mark =
+            symClean === activeTradeSymbolNormRef.current && livePriceRef.current && livePriceRef.current > 0
+              ? livePriceRef.current
+              : q?.mid && q.mid > 0
+                ? q.mid
+                : oldPos.entryPrice;
+
+          const { pnlUsd, roiPct } = computePositionPnl(oldPos, mark);
+          const siteEntry = oldPos.siteEntryPrice;
+          const hasSiteEntry = typeof siteEntry === 'number' && Number.isFinite(siteEntry) && siteEntry > 0;
+          const sitePnlUsd = hasSiteEntry
+            ? (oldPos.side === 'long' ? mark - siteEntry : siteEntry - mark) * oldPos.quantity
+            : undefined;
+          const baseMargin = oldPos.marginUsd > 0 ? oldPos.marginUsd : oldPos.notionalUsd;
+          const siteRoiPct =
+            sitePnlUsd !== undefined && baseMargin > 0 ? (sitePnlUsd / baseMargin) * 100 : undefined;
+
+          const closedRec: ClosedTradeRecord = {
+            id: `sync_${now}_${Math.random().toString(36).slice(2, 7)}`,
+            pairLabel: oldPos.pairLabel,
+            symbol: oldPos.symbol,
+            exchange: oldPos.exchange,
+            executionMode: oldPos.executionMode,
+            marketMode: oldPos.marketMode,
+            side: oldPos.side,
+            leverage: oldPos.leverage,
+            entryPrice: oldPos.entryPrice,
+            exitPrice: mark,
+            quantity: oldPos.quantity,
+            marginUsd: oldPos.marginUsd,
+            realizedPnlUsd: pnlUsd,
+            realizedRoiPct: roiPct,
+            openedAt: oldPos.openedAt,
+            closedAt: now,
+            closeReason: 'exchange_sync',
+            source: 'exchange_sync',
+            exitReason: 'بسته شده در صرافی',
+            siteEntryPrice: hasSiteEntry ? siteEntry : undefined,
+            siteExitPrice: hasSiteEntry ? mark : undefined,
+            sitePnlUsd,
+            siteRoiPct,
+            exchangeEntryPrice: oldPos.entryPrice,
+            exchangeExitPrice: mark,
+            exchangePnlUsd: pnlUsd,
+            exchangeRoiPct: roiPct,
+            entryDiffUsd: hasSiteEntry ? oldPos.entryPrice - siteEntry : undefined,
+            entryDiffPct: hasSiteEntry ? ((oldPos.entryPrice - siteEntry) / siteEntry) * 100 : undefined,
+            pnlDiffUsd: sitePnlUsd !== undefined ? pnlUsd - sitePnlUsd : undefined,
+            roiDiffPct: siteRoiPct !== undefined ? roiPct - siteRoiPct : undefined,
+            priceSource: 'exchange_position',
+          };
+          newlyClosedTrades.push(closedRec);
+          if (alertOwnerKey) {
+            void syncRecordTradeHistory({ ownerKey: alertOwnerKey, trade: closedRec });
+          }
+        }
+      }
+      syncedExchangeOnceRef.current.add(exchange);
+
+      if (newlyClosedTrades.length > 0) {
+        syncServerTradeHistorySoon();
+      }
+
+      const nextPositions = [...livePositions, ...keepOtherPositions].slice(0, 60);
+      let nextOrders = prev.openOrders;
+      if (ordersSynced) {
+        const keepOtherOrders = prev.openOrders.filter((o) => !isThisExchange(o));
+        nextOrders = [...incomingOrders, ...keepOtherOrders].slice(0, 60);
+      }
+
+      const nextHistory =
+        newlyClosedTrades.length > 0
+          ? mergeTradeHistoryRecords([...newlyClosedTrades, ...prev.history], [], 150)
+          : prev.history;
+
+      const samePos =
+        nextPositions.length === prev.positions.length &&
+        nextPositions.every((np, idx) => {
+          const op = prev.positions[idx];
+          return (
+            op &&
+            op.id === np.id &&
+            op.side === np.side &&
+            op.quantity === np.quantity &&
+            op.entryPrice === np.entryPrice &&
+            op.marginUsd === np.marginUsd &&
+            op.leverage === np.leverage &&
+            op.liquidationPrice === np.liquidationPrice
+          );
+        });
+
+      const sameOrd =
+        nextOrders.length === prev.openOrders.length &&
+        nextOrders.every((no, idx) => {
+          const oo = prev.openOrders[idx];
+          return oo && oo.id === no.id && oo.limitPrice === no.limitPrice && oo.quantity === no.quantity;
+        });
+
+      if (samePos && sameOrd && newlyClosedTrades.length === 0) return prev;
+      return {
+        ...prev,
+        positions: nextPositions,
+        openOrders: nextOrders,
+        history: nextHistory,
+      };
+    },
+    [alertOwnerKey, syncServerTradeHistorySoon]
+  );
+
   const reconcileMexcLiveSnapshot = useCallback(
     async (fresh = false, signal?: AbortSignal) => {
       if (!mexcLiveConnected || !alertOwnerKey) return;
@@ -4587,39 +4890,33 @@ export default function App({
       if (!snap || !snap.ok || !snap.configured) return;
 
       setMexcLiveSyncedAt(snap.syncedAt || Date.now());
-      setTradingBook((prev) => {
-        const keepNonMexcFutPositions = prev.positions.filter(
-          (p) => !(p.executionMode === 'mexc_live' && p.exchange === 'mexc' && p.marketMode === 'futures')
-        );
-        const livePositions: LivePosition[] = snap.positions.map((p) => ({
-          id: p.id,
-          pairId: p.pairId,
-          pairLabel: p.pairLabel,
-          symbol: p.symbol,
+      setTradingBook((prev) =>
+        reconcileLiveExchangePositions({
           exchange: 'mexc',
           executionMode: 'mexc_live',
-          marketMode: 'futures',
-          side: p.side,
-          leverage: p.leverage,
-          marginMode: p.marginMode,
-          entryPrice: p.entryPrice,
-          quantity: p.quantity,
-          notionalUsd: p.notionalUsd,
-          marginUsd: p.marginUsd,
-          liquidationPrice:
-            p.liquidationPrice ??
-            computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
-          openedAt: p.openedAt,
-        }));
-
-        const nextPositions = [...livePositions, ...keepNonMexcFutPositions].slice(0, 60);
-
-        let nextOrders = prev.openOrders;
-        if (snap.ordersSynced) {
-          const keepNonMexcFutOrders = prev.openOrders.filter(
-            (o) => !(o.executionMode === 'mexc_live' && o.exchange === 'mexc' && o.marketMode === 'futures')
-          );
-          const liveOrders: LiveOpenOrder[] = snap.openOrders.map((o) => ({
+          prev,
+          incomingRaw: snap.positions.map((p) => ({
+            id: p.id,
+            pairId: p.pairId,
+            pairLabel: p.pairLabel,
+            symbol: p.symbol,
+            exchange: 'mexc',
+            executionMode: 'mexc_live',
+            marketMode: 'futures',
+            side: p.side,
+            leverage: p.leverage,
+            marginMode: p.marginMode,
+            entryPrice: p.entryPrice,
+            quantity: p.quantity,
+            notionalUsd: p.notionalUsd,
+            marginUsd: p.marginUsd,
+            liquidationPrice:
+              p.liquidationPrice ??
+              computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
+            openedAt: p.openedAt,
+          })),
+          ordersSynced: snap.ordersSynced,
+          incomingOrders: snap.openOrders.map((o) => ({
             id: o.id,
             pairId: o.pairId,
             pairLabel: o.pairLabel,
@@ -4637,50 +4934,12 @@ export default function App({
             marginUsd: o.marginUsd,
             createdAt: o.createdAt,
             exchangeOrderId: o.exchangeOrderId,
-          }));
-          nextOrders = [...liveOrders, ...keepNonMexcFutOrders].slice(0, 60);
-        }
-
-        // Shallow equality guard so 500ms polling causes zero unnecessary React re-renders when nothing changed
-        const samePos =
-          nextPositions.length === prev.positions.length &&
-          nextPositions.every((np, idx) => {
-            const op = prev.positions[idx];
-            return (
-              op &&
-              op.id === np.id &&
-              op.side === np.side &&
-              op.quantity === np.quantity &&
-              op.entryPrice === np.entryPrice &&
-              op.marginUsd === np.marginUsd &&
-              op.leverage === np.leverage &&
-              op.liquidationPrice === np.liquidationPrice
-            );
-          });
-
-        const sameOrd =
-          nextOrders.length === prev.openOrders.length &&
-          nextOrders.every((no, idx) => {
-            const oo = prev.openOrders[idx];
-            return (
-              oo &&
-              oo.id === no.id &&
-              oo.limitPrice === no.limitPrice &&
-              oo.quantity === no.quantity
-            );
-          });
-
-        if (samePos && sameOrd) return prev;
-        return {
-          ...prev,
-          positions: nextPositions,
-          openOrders: nextOrders,
-        };
-      });
+          })),
+        })
+      );
     },
-    [mexcLiveConnected, alertOwnerKey]
+    [mexcLiveConnected, alertOwnerKey, reconcileLiveExchangePositions]
   );
-
   // Real-time 500ms MEXC Futures position & open order monitor (auto-pauses when tab is hidden)
   useEffect(() => {
     if (!mexcLiveConnected || !alertOwnerKey) {
@@ -4739,39 +4998,33 @@ export default function App({
       if (!snap || !snap.ok || !snap.configured) return;
 
       setTabdealLiveSyncedAt(snap.syncedAt || Date.now());
-      setTradingBook((prev) => {
-        const keepNonTabdealFutPositions = prev.positions.filter(
-          (p) => !(p.executionMode === 'tabdeal_live' && p.exchange === 'tabdeal' && p.marketMode === 'futures')
-        );
-        const livePositions: LivePosition[] = snap.positions.map((p) => ({
-          id: p.id,
-          pairId: p.pairId,
-          pairLabel: p.pairLabel,
-          symbol: p.symbol,
+      setTradingBook((prev) =>
+        reconcileLiveExchangePositions({
           exchange: 'tabdeal',
           executionMode: 'tabdeal_live',
-          marketMode: 'futures',
-          side: p.side,
-          leverage: p.leverage,
-          marginMode: p.marginMode,
-          entryPrice: p.entryPrice,
-          quantity: p.quantity,
-          notionalUsd: p.notionalUsd,
-          marginUsd: p.marginUsd,
-          liquidationPrice:
-            p.liquidationPrice ??
-            computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
-          openedAt: p.openedAt,
-        }));
-
-        const nextPositions = [...livePositions, ...keepNonTabdealFutPositions].slice(0, 60);
-
-        let nextOrders = prev.openOrders;
-        if (snap.ordersSynced) {
-          const keepNonTabdealFutOrders = prev.openOrders.filter(
-            (o) => !(o.executionMode === 'tabdeal_live' && o.exchange === 'tabdeal' && o.marketMode === 'futures')
-          );
-          const liveOrders: LiveOpenOrder[] = snap.openOrders.map((o) => ({
+          prev,
+          incomingRaw: snap.positions.map((p) => ({
+            id: p.id,
+            pairId: p.pairId,
+            pairLabel: p.pairLabel,
+            symbol: p.symbol,
+            exchange: 'tabdeal',
+            executionMode: 'tabdeal_live',
+            marketMode: 'futures',
+            side: p.side,
+            leverage: p.leverage,
+            marginMode: p.marginMode,
+            entryPrice: p.entryPrice,
+            quantity: p.quantity,
+            notionalUsd: p.notionalUsd,
+            marginUsd: p.marginUsd,
+            liquidationPrice:
+              p.liquidationPrice ??
+              computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
+            openedAt: p.openedAt,
+          })),
+          ordersSynced: snap.ordersSynced,
+          incomingOrders: snap.openOrders.map((o) => ({
             id: o.id,
             pairId: o.pairId,
             pairLabel: o.pairLabel,
@@ -4789,47 +5042,11 @@ export default function App({
             marginUsd: o.marginUsd,
             createdAt: o.createdAt,
             exchangeOrderId: o.exchangeOrderId,
-          }));
-          nextOrders = [...liveOrders, ...keepNonTabdealFutOrders].slice(0, 60);
-        }
-
-        const samePos =
-          nextPositions.length === prev.positions.length &&
-          nextPositions.every((np, idx) => {
-            const op = prev.positions[idx];
-            return (
-              op &&
-              op.id === np.id &&
-              op.side === np.side &&
-              op.quantity === np.quantity &&
-              op.entryPrice === np.entryPrice &&
-              op.marginUsd === np.marginUsd &&
-              op.leverage === np.leverage &&
-              op.liquidationPrice === np.liquidationPrice
-            );
-          });
-
-        const sameOrd =
-          nextOrders.length === prev.openOrders.length &&
-          nextOrders.every((no, idx) => {
-            const oo = prev.openOrders[idx];
-            return (
-              oo &&
-              oo.id === no.id &&
-              oo.limitPrice === no.limitPrice &&
-              oo.quantity === no.quantity
-            );
-          });
-
-        if (samePos && sameOrd) return prev;
-        return {
-          ...prev,
-          positions: nextPositions,
-          openOrders: nextOrders,
-        };
-      });
+          })),
+        })
+      );
     },
-    [tabdealLiveConnected, alertOwnerKey]
+    [tabdealLiveConnected, alertOwnerKey, reconcileLiveExchangePositions]
   );
 
   // Real-time 500ms Tabdeal Futures position & open order monitor (auto-pauses when tab is hidden)
@@ -4890,39 +5107,33 @@ export default function App({
       if (!snap || !snap.ok || !snap.configured) return;
 
       setBingxLiveSyncedAt(snap.syncedAt || Date.now());
-      setTradingBook((prev) => {
-        const keepNonBingxFutPositions = prev.positions.filter(
-          (p) => !(p.executionMode === 'bingx_live' && p.exchange === 'bingx' && p.marketMode === 'futures')
-        );
-        const livePositions: LivePosition[] = snap.positions.map((p) => ({
-          id: p.id,
-          pairId: p.pairId,
-          pairLabel: p.pairLabel,
-          symbol: p.symbol,
+      setTradingBook((prev) =>
+        reconcileLiveExchangePositions({
           exchange: 'bingx',
           executionMode: 'bingx_live',
-          marketMode: 'futures',
-          side: p.side,
-          leverage: p.leverage,
-          marginMode: p.marginMode,
-          entryPrice: p.entryPrice,
-          quantity: p.quantity,
-          notionalUsd: p.notionalUsd,
-          marginUsd: p.marginUsd,
-          liquidationPrice:
-            p.liquidationPrice ??
-            computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
-          openedAt: p.openedAt,
-        }));
-
-        const nextPositions = [...livePositions, ...keepNonBingxFutPositions].slice(0, 60);
-
-        let nextOrders = prev.openOrders;
-        if (snap.ordersSynced) {
-          const keepNonBingxFutOrders = prev.openOrders.filter(
-            (o) => !(o.executionMode === 'bingx_live' && o.exchange === 'bingx' && o.marketMode === 'futures')
-          );
-          const liveOrders: LiveOpenOrder[] = snap.openOrders.map((o) => ({
+          prev,
+          incomingRaw: snap.positions.map((p) => ({
+            id: p.id,
+            pairId: p.pairId,
+            pairLabel: p.pairLabel,
+            symbol: p.symbol,
+            exchange: 'bingx',
+            executionMode: 'bingx_live',
+            marketMode: 'futures',
+            side: p.side,
+            leverage: p.leverage,
+            marginMode: p.marginMode,
+            entryPrice: p.entryPrice,
+            quantity: p.quantity,
+            notionalUsd: p.notionalUsd,
+            marginUsd: p.marginUsd,
+            liquidationPrice:
+              p.liquidationPrice ??
+              computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
+            openedAt: p.openedAt,
+          })),
+          ordersSynced: snap.ordersSynced,
+          incomingOrders: snap.openOrders.map((o) => ({
             id: o.id,
             pairId: o.pairId,
             pairLabel: o.pairLabel,
@@ -4940,47 +5151,11 @@ export default function App({
             marginUsd: o.marginUsd,
             createdAt: o.createdAt,
             exchangeOrderId: o.exchangeOrderId,
-          }));
-          nextOrders = [...liveOrders, ...keepNonBingxFutOrders].slice(0, 60);
-        }
-
-        const samePos =
-          nextPositions.length === prev.positions.length &&
-          nextPositions.every((np, idx) => {
-            const op = prev.positions[idx];
-            return (
-              op &&
-              op.id === np.id &&
-              op.side === np.side &&
-              op.quantity === np.quantity &&
-              op.entryPrice === np.entryPrice &&
-              op.marginUsd === np.marginUsd &&
-              op.leverage === np.leverage &&
-              op.liquidationPrice === np.liquidationPrice
-            );
-          });
-
-        const sameOrd =
-          nextOrders.length === prev.openOrders.length &&
-          nextOrders.every((no, idx) => {
-            const oo = prev.openOrders[idx];
-            return (
-              oo &&
-              oo.id === no.id &&
-              oo.limitPrice === no.limitPrice &&
-              oo.quantity === no.quantity
-            );
-          });
-
-        if (samePos && sameOrd) return prev;
-        return {
-          ...prev,
-          positions: nextPositions,
-          openOrders: nextOrders,
-        };
-      });
+          })),
+        })
+      );
     },
-    [bingxLiveConnected, alertOwnerKey]
+    [bingxLiveConnected, alertOwnerKey, reconcileLiveExchangePositions]
   );
 
   // Real-time BingX USDⓈ-M Perpetual Futures position & open order monitor (auto-pauses when tab is hidden)
@@ -5041,39 +5216,33 @@ export default function App({
       if (!snap || !snap.ok || !snap.configured) return;
 
       setHyperliquidLiveSyncedAt(snap.syncedAt || Date.now());
-      setTradingBook((prev) => {
-        const keepNonHlFutPositions = prev.positions.filter(
-          (p) => !(p.executionMode === 'hyperliquid_live' && p.exchange === 'hyperliquid' && p.marketMode === 'futures')
-        );
-        const livePositions: LivePosition[] = snap.positions.map((p) => ({
-          id: p.id,
-          pairId: p.pairId,
-          pairLabel: p.pairLabel,
-          symbol: p.symbol,
+      setTradingBook((prev) =>
+        reconcileLiveExchangePositions({
           exchange: 'hyperliquid',
           executionMode: 'hyperliquid_live',
-          marketMode: 'futures',
-          side: p.side,
-          leverage: p.leverage,
-          marginMode: p.marginMode,
-          entryPrice: p.entryPrice,
-          quantity: p.quantity,
-          notionalUsd: p.notionalUsd,
-          marginUsd: p.marginUsd,
-          liquidationPrice:
-            p.liquidationPrice ??
-            computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
-          openedAt: p.openedAt,
-        }));
-
-        const nextPositions = [...livePositions, ...keepNonHlFutPositions].slice(0, 60);
-
-        let nextOrders = prev.openOrders;
-        if (snap.ordersSynced) {
-          const keepNonHlFutOrders = prev.openOrders.filter(
-            (o) => !(o.executionMode === 'hyperliquid_live' && o.exchange === 'hyperliquid' && o.marketMode === 'futures')
-          );
-          const liveOrders: LiveOpenOrder[] = snap.openOrders.map((o) => ({
+          prev,
+          incomingRaw: snap.positions.map((p) => ({
+            id: p.id,
+            pairId: p.pairId,
+            pairLabel: p.pairLabel,
+            symbol: p.symbol,
+            exchange: 'hyperliquid',
+            executionMode: 'hyperliquid_live',
+            marketMode: 'futures',
+            side: p.side,
+            leverage: p.leverage,
+            marginMode: p.marginMode,
+            entryPrice: p.entryPrice,
+            quantity: p.quantity,
+            notionalUsd: p.notionalUsd,
+            marginUsd: p.marginUsd,
+            liquidationPrice:
+              p.liquidationPrice ??
+              computeLiquidationPrice(p.entryPrice, p.side, p.leverage, 'futures'),
+            openedAt: p.openedAt,
+          })),
+          ordersSynced: snap.ordersSynced,
+          incomingOrders: snap.openOrders.map((o) => ({
             id: o.id,
             pairId: o.pairId,
             pairLabel: o.pairLabel,
@@ -5091,47 +5260,11 @@ export default function App({
             marginUsd: o.marginUsd,
             createdAt: o.createdAt,
             exchangeOrderId: o.exchangeOrderId,
-          }));
-          nextOrders = [...liveOrders, ...keepNonHlFutOrders].slice(0, 60);
-        }
-
-        const samePos =
-          nextPositions.length === prev.positions.length &&
-          nextPositions.every((np, idx) => {
-            const op = prev.positions[idx];
-            return (
-              op &&
-              op.id === np.id &&
-              op.side === np.side &&
-              op.quantity === np.quantity &&
-              op.entryPrice === np.entryPrice &&
-              op.marginUsd === np.marginUsd &&
-              op.leverage === np.leverage &&
-              op.liquidationPrice === np.liquidationPrice
-            );
-          });
-
-        const sameOrd =
-          nextOrders.length === prev.openOrders.length &&
-          nextOrders.every((no, idx) => {
-            const oo = prev.openOrders[idx];
-            return (
-              oo &&
-              oo.id === no.id &&
-              oo.limitPrice === no.limitPrice &&
-              oo.quantity === no.quantity
-            );
-          });
-
-        if (samePos && sameOrd) return prev;
-        return {
-          ...prev,
-          positions: nextPositions,
-          openOrders: nextOrders,
-        };
-      });
+          })),
+        })
+      );
     },
-    [hyperliquidLiveConnected, alertOwnerKey]
+    [hyperliquidLiveConnected, alertOwnerKey, reconcileLiveExchangePositions]
   );
 
   // Real-time Hyperliquid Perpetual Futures position & open order monitor (auto-pauses when tab is hidden)
@@ -5257,6 +5390,9 @@ export default function App({
         let exchangeOrderId: string | undefined;
         let feedbackText = '';
 
+        let exchangeFillPrice: number | undefined;
+        let exchangeFilledQty: number | undefined;
+
         // 1. Direct LBank / MEXC / Tabdeal / BingX / Hyperliquid API real execution when configured
         if (exchange === 'lbank' && lbankLiveConnected) {
           const res = await executeLBankManualTrade({
@@ -5278,6 +5414,8 @@ export default function App({
           }
           executionMode = 'lbank_live';
           exchangeOrderId = res.orderId;
+          exchangeFillPrice = res.executedPrice;
+          exchangeFilledQty = res.filledQty;
           feedbackText = res.summaryFa || 'سفارش واقعی روی LBank ثبت شد.';
         } else if (exchange === 'mexc' && mexcLiveConnected) {
           const res = await executeMexcManualTrade({
@@ -5299,6 +5437,8 @@ export default function App({
           }
           executionMode = 'mexc_live';
           exchangeOrderId = res.orderId;
+          exchangeFillPrice = res.executedPrice;
+          exchangeFilledQty = res.filledQty;
           feedbackText = res.summaryFa || 'سفارش واقعی روی MEXC ثبت شد.';
         } else if (exchange === 'tabdeal' && tabdealLiveConnected) {
           const res = await executeTabdealManualTrade({
@@ -5319,6 +5459,8 @@ export default function App({
           }
           executionMode = 'tabdeal_live';
           exchangeOrderId = res.orderId;
+          exchangeFillPrice = res.executedPrice;
+          exchangeFilledQty = res.filledQty;
           feedbackText = res.summaryFa || 'سفارش واقعی روی فیوچرز تبدیل ثبت شد.';
         } else if (exchange === 'bingx' && bingxLiveConnected) {
           const res = await executeBingxManualTrade({
@@ -5339,6 +5481,8 @@ export default function App({
           }
           executionMode = 'bingx_live';
           exchangeOrderId = res.orderId;
+          exchangeFillPrice = res.executedPrice;
+          exchangeFilledQty = res.filledQty;
           feedbackText = res.summaryFa || 'سفارش واقعی روی فیوچرز BingX ثبت شد.';
         } else if (exchange === 'hyperliquid' && hyperliquidLiveConnected) {
           const res = await executeHyperliquidManualTrade({
@@ -5359,6 +5503,8 @@ export default function App({
           }
           executionMode = 'hyperliquid_live';
           exchangeOrderId = res.orderId;
+          exchangeFillPrice = res.executedPrice;
+          exchangeFilledQty = res.filledQty;
           feedbackText = res.summaryFa || 'سفارش واقعی روی فیوچرز Hyperliquid ثبت شد.';
         } else if (
           exchange !== 'paper' &&
@@ -5419,8 +5565,18 @@ export default function App({
           feedbackText = `${params.orderType === 'limit' ? 'سفارش لیمیت' : 'پوزیشن'} ${sideFa} ${activePair.displayPair} روی ${getTradingExchangeShortName(exchange)} ثبت شد (شبیه‌ساز).`;
         }
 
-        const notionalUsd = sizeUsdt * leverage;
-        const quantity = notionalUsd / targetPrice;
+        const effectiveEntryPrice =
+          exchangeFillPrice && Number.isFinite(exchangeFillPrice) && exchangeFillPrice > 0
+            ? exchangeFillPrice
+            : targetPrice;
+        const notionalUsd =
+          exchangeFilledQty && exchangeFilledQty > 0
+            ? exchangeFilledQty * effectiveEntryPrice
+            : sizeUsdt * leverage;
+        const quantity =
+          exchangeFilledQty && exchangeFilledQty > 0
+            ? exchangeFilledQty
+            : notionalUsd / effectiveEntryPrice;
 
         if (params.orderType === 'limit') {
           const newOrder: LiveOpenOrder = {
@@ -5458,11 +5614,12 @@ export default function App({
             side: posSide,
             leverage,
             marginMode,
-            entryPrice: targetPrice,
+            entryPrice: effectiveEntryPrice,
+            siteEntryPrice: targetPrice,
             quantity,
             notionalUsd,
             marginUsd: sizeUsdt,
-            liquidationPrice: computeLiquidationPrice(targetPrice, posSide, leverage, marketMode),
+            liquidationPrice: computeLiquidationPrice(effectiveEntryPrice, posSide, leverage, marketMode),
             openedAt: Date.now(),
             exchangeOrderId,
           };
@@ -5518,9 +5675,16 @@ export default function App({
   const handleClosePosition = useCallback(
     async (pos: LivePosition, markPrice: number) => {
       if (closingPositionId) return;
-      const exitPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
+      const siteExitPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
       setClosingPositionId(pos.id);
       try {
+        let exFillExitPrice: number | undefined;
+        let exRealizedPnlUsd: number | undefined;
+        let exFeeUsd: number | undefined;
+        let exOrderId: string | undefined;
+        let exPriceSource: ClosedTradeRecord['priceSource'];
+        let executedOnLiveExchange = false;
+
         if (
           (pos.executionMode === 'lbank_live' && pos.exchange === 'lbank' && lbankLiveConnected) ||
           (pos.executionMode === 'mexc_live' && pos.exchange === 'mexc' && mexcLiveConnected) ||
@@ -5547,7 +5711,7 @@ export default function App({
                   symbol: pos.symbol,
                   action: closeAction,
                   orderType: 'market',
-                  price: exitPrice,
+                  price: siteExitPrice,
                   orderSize: String(pos.marginUsd),
                   orderSizeUnit: 'usdt',
                   leverage: pos.leverage,
@@ -5562,7 +5726,7 @@ export default function App({
                     symbol: pos.symbol,
                     action: closeAction,
                     orderType: 'market',
-                    price: exitPrice,
+                    price: siteExitPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5577,7 +5741,7 @@ export default function App({
                     symbol: pos.symbol,
                     action: closeAction,
                     orderType: 'market',
-                    price: exitPrice,
+                    price: siteExitPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5592,7 +5756,7 @@ export default function App({
                     action: closeAction,
                     orderType: 'market',
                     marketMode: pos.marketMode,
-                    price: exitPrice,
+                    price: siteExitPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5604,9 +5768,31 @@ export default function App({
             showTradeFeedback(false, res.error || `بستن پوزیشن در ${exLabel} ناموفق بود.`);
             return;
           }
+          executedOnLiveExchange = true;
+          markRecentManualClose(pos.exchange, pos.symbol, pos.side);
+          exFillExitPrice = res.executedPrice;
+          exRealizedPnlUsd = res.realizedPnlUsd;
+          exFeeUsd = res.feeUsd;
+          exOrderId = res.orderId;
+          exPriceSource = res.priceSource;
         }
 
-        const { pnlUsd, roiPct } = computePositionPnl(pos, exitPrice);
+        const effectiveExit =
+          exFillExitPrice && Number.isFinite(exFillExitPrice) && exFillExitPrice > 0
+            ? exFillExitPrice
+            : siteExitPrice;
+        const computed = computePositionPnl(pos, effectiveExit);
+        const baseMargin = pos.marginUsd > 0 ? pos.marginUsd : pos.notionalUsd;
+        const finalPnlUsd =
+          exRealizedPnlUsd !== undefined && Number.isFinite(exRealizedPnlUsd)
+            ? exRealizedPnlUsd
+            : computed.pnlUsd;
+        const finalRoiPct = baseMargin > 0 ? (finalPnlUsd / baseMargin) * 100 : computed.roiPct;
+
+        const siteEntry = pos.siteEntryPrice ?? pos.entryPrice;
+        const sitePnlUsd = (pos.side === 'long' ? siteExitPrice - siteEntry : siteEntry - siteExitPrice) * pos.quantity;
+        const siteRoiPct = baseMargin > 0 ? (sitePnlUsd / baseMargin) * 100 : 0;
+
         const closed: ClosedTradeRecord = {
           id: `cls_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           pairLabel: pos.pairLabel,
@@ -5617,25 +5803,48 @@ export default function App({
           side: pos.side,
           leverage: pos.leverage,
           entryPrice: pos.entryPrice,
-          exitPrice,
+          exitPrice: effectiveExit,
           quantity: pos.quantity,
-          realizedPnlUsd: pnlUsd,
-          realizedRoiPct: roiPct,
+          marginUsd: pos.marginUsd,
+          realizedPnlUsd: finalPnlUsd,
+          realizedRoiPct: finalRoiPct,
           openedAt: pos.openedAt,
           closedAt: Date.now(),
           closeReason: 'manual',
+          source: 'manual',
+          exitReason: 'بستن دستی',
+          orderId: exOrderId ?? pos.exchangeOrderId,
+          siteEntryPrice: siteEntry,
+          siteExitPrice,
+          sitePnlUsd,
+          siteRoiPct,
+          exchangeEntryPrice: executedOnLiveExchange ? pos.entryPrice : undefined,
+          exchangeExitPrice: executedOnLiveExchange ? effectiveExit : undefined,
+          exchangePnlUsd: executedOnLiveExchange ? finalPnlUsd : undefined,
+          exchangeRoiPct: executedOnLiveExchange ? finalRoiPct : undefined,
+          entryDiffUsd: executedOnLiveExchange ? pos.entryPrice - siteEntry : undefined,
+          entryDiffPct: executedOnLiveExchange && siteEntry > 0 ? ((pos.entryPrice - siteEntry) / siteEntry) * 100 : undefined,
+          exitDiffUsd: executedOnLiveExchange ? effectiveExit - siteExitPrice : undefined,
+          exitDiffPct: executedOnLiveExchange && siteExitPrice > 0 ? ((effectiveExit - siteExitPrice) / siteExitPrice) * 100 : undefined,
+          pnlDiffUsd: executedOnLiveExchange ? finalPnlUsd - sitePnlUsd : undefined,
+          roiDiffPct: executedOnLiveExchange ? finalRoiPct - siteRoiPct : undefined,
+          feeUsd: exFeeUsd,
+          priceSource: exPriceSource,
         };
 
         setTradingBook((prev) => ({
           ...prev,
           positions: prev.positions.filter((p) => p.id !== pos.id),
-          history: [closed, ...prev.history].slice(0, 120),
+          history: mergeTradeHistoryRecords([closed, ...prev.history], [], 150),
         }));
+        if (alertOwnerKey) {
+          void syncRecordTradeHistory({ ownerKey: alertOwnerKey, trade: closed });
+        }
 
-        const sign = pnlUsd >= 0 ? '+' : '-';
+        const sign = finalPnlUsd >= 0 ? '+' : '-';
         showTradeFeedback(
           true,
-          `پوزیشن ${pos.pairLabel} بسته شد · سود/زیان: ${sign}$${Math.abs(pnlUsd).toFixed(2)}`
+          `پوزیشن ${pos.pairLabel} بسته شد · سود/زیان: ${sign}$${Math.abs(finalPnlUsd).toFixed(2)}`
         );
         if (pos.executionMode === 'mexc_live') {
           void reconcileMexcLiveSnapshot(true);
@@ -5659,6 +5868,7 @@ export default function App({
       hyperliquidLiveConnected,
       alertOwnerKey,
       showTradeFeedback,
+      markRecentManualClose,
       reconcileMexcLiveSnapshot,
       reconcileTabdealLiveSnapshot,
       reconcileBingxLiveSnapshot,
@@ -5680,10 +5890,17 @@ export default function App({
   const handleReversePosition = useCallback(
     async (pos: LivePosition, markPrice: number) => {
       if (closingPositionId || pos.marketMode !== 'futures') return;
-      const execPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
+      const siteExecPrice = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : pos.entryPrice;
       const nextSide: 'long' | 'short' = pos.side === 'long' ? 'short' : 'long';
       setClosingPositionId(pos.id);
       try {
+        let exClosePrice: number | undefined;
+        let exClosePnl: number | undefined;
+        let exCloseFee: number | undefined;
+        let exClosePriceSource: ClosedTradeRecord['priceSource'];
+        let exOpenPrice: number | undefined;
+        let executedOnLiveExchange = false;
+
         if (
           (pos.executionMode === 'lbank_live' && pos.exchange === 'lbank' && lbankLiveConnected) ||
           (pos.executionMode === 'mexc_live' && pos.exchange === 'mexc' && mexcLiveConnected) ||
@@ -5699,7 +5916,7 @@ export default function App({
                   symbol: pos.symbol,
                   action: pos.side === 'long' ? 'sell' : 'buy',
                   orderType: 'market',
-                  price: execPrice,
+                  price: siteExecPrice,
                   orderSize: String(pos.marginUsd),
                   orderSizeUnit: 'usdt',
                   leverage: pos.leverage,
@@ -5714,7 +5931,7 @@ export default function App({
                     symbol: pos.symbol,
                     action: pos.side === 'long' ? 'sell' : 'buy',
                     orderType: 'market',
-                    price: execPrice,
+                    price: siteExecPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5729,7 +5946,7 @@ export default function App({
                       symbol: pos.symbol,
                       action: pos.side === 'long' ? 'sell' : 'buy',
                       orderType: 'market',
-                      price: execPrice,
+                      price: siteExecPrice,
                       orderSize: String(pos.marginUsd),
                       orderSizeUnit: 'usdt',
                       leverage: pos.leverage,
@@ -5744,7 +5961,7 @@ export default function App({
                       action: pos.side === 'long' ? 'sell' : 'buy',
                       orderType: 'market',
                       marketMode: 'futures',
-                      price: execPrice,
+                      price: siteExecPrice,
                       orderSize: String(pos.marginUsd),
                       orderSizeUnit: 'usdt',
                       leverage: pos.leverage,
@@ -5756,6 +5973,13 @@ export default function App({
             showTradeFeedback(false, closeRes.error || 'بستن پوزیشن برای معکوس کردن ناموفق بود.');
             return;
           }
+          executedOnLiveExchange = true;
+          markRecentManualClose(pos.exchange, pos.symbol, pos.side);
+          exClosePrice = closeRes.executedPrice;
+          exClosePnl = closeRes.realizedPnlUsd;
+          exCloseFee = closeRes.feeUsd;
+          exClosePriceSource = closeRes.priceSource;
+
           const openRes =
             pos.exchange === 'hyperliquid'
               ? await executeHyperliquidManualTrade({
@@ -5764,7 +5988,7 @@ export default function App({
                   symbol: pos.symbol,
                   action: nextSide === 'long' ? 'buy' : 'sell',
                   orderType: 'market',
-                  price: execPrice,
+                  price: siteExecPrice,
                   orderSize: String(pos.marginUsd),
                   orderSizeUnit: 'usdt',
                   leverage: pos.leverage,
@@ -5777,7 +6001,7 @@ export default function App({
                     symbol: pos.symbol,
                     action: nextSide === 'long' ? 'buy' : 'sell',
                     orderType: 'market',
-                    price: execPrice,
+                    price: siteExecPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5790,7 +6014,7 @@ export default function App({
                     symbol: pos.symbol,
                     action: nextSide === 'long' ? 'buy' : 'sell',
                     orderType: 'market',
-                    price: execPrice,
+                    price: siteExecPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5803,7 +6027,7 @@ export default function App({
                     action: nextSide === 'long' ? 'buy' : 'sell',
                     orderType: 'market',
                     marketMode: 'futures',
-                    price: execPrice,
+                    price: siteExecPrice,
                     orderSize: String(pos.marginUsd),
                     orderSizeUnit: 'usdt',
                     leverage: pos.leverage,
@@ -5813,9 +6037,19 @@ export default function App({
             showTradeFeedback(false, openRes.error || 'باز کردن پوزیشن معکوس ناموفق بود.');
             return;
           }
+          exOpenPrice = openRes.executedPrice;
         }
 
-        const { pnlUsd, roiPct } = computePositionPnl(pos, execPrice);
+        const effectiveClose = exClosePrice && exClosePrice > 0 ? exClosePrice : siteExecPrice;
+        const effectiveReopen = exOpenPrice && exOpenPrice > 0 ? exOpenPrice : siteExecPrice;
+        const computed = computePositionPnl(pos, effectiveClose);
+        const baseMargin = pos.marginUsd > 0 ? pos.marginUsd : pos.notionalUsd;
+        const finalPnlUsd = exClosePnl !== undefined && Number.isFinite(exClosePnl) ? exClosePnl : computed.pnlUsd;
+        const finalRoiPct = baseMargin > 0 ? (finalPnlUsd / baseMargin) * 100 : computed.roiPct;
+        const siteEntry = pos.siteEntryPrice ?? pos.entryPrice;
+        const sitePnlUsd = (pos.side === 'long' ? siteExecPrice - siteEntry : siteEntry - siteExecPrice) * pos.quantity;
+        const siteRoiPct = baseMargin > 0 ? (sitePnlUsd / baseMargin) * 100 : 0;
+
         const closed: ClosedTradeRecord = {
           id: `cls_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           pairLabel: pos.pairLabel,
@@ -5826,29 +6060,52 @@ export default function App({
           side: pos.side,
           leverage: pos.leverage,
           entryPrice: pos.entryPrice,
-          exitPrice: execPrice,
+          exitPrice: effectiveClose,
           quantity: pos.quantity,
-          realizedPnlUsd: pnlUsd,
-          realizedRoiPct: roiPct,
+          marginUsd: pos.marginUsd,
+          realizedPnlUsd: finalPnlUsd,
+          realizedRoiPct: finalRoiPct,
           openedAt: pos.openedAt,
           closedAt: Date.now(),
           closeReason: 'reverse',
+          source: 'manual',
+          exitReason: 'معکوس دستی',
+          siteEntryPrice: siteEntry,
+          siteExitPrice: siteExecPrice,
+          sitePnlUsd,
+          siteRoiPct,
+          exchangeEntryPrice: executedOnLiveExchange ? pos.entryPrice : undefined,
+          exchangeExitPrice: executedOnLiveExchange ? effectiveClose : undefined,
+          exchangePnlUsd: executedOnLiveExchange ? finalPnlUsd : undefined,
+          exchangeRoiPct: executedOnLiveExchange ? finalRoiPct : undefined,
+          entryDiffUsd: executedOnLiveExchange ? pos.entryPrice - siteEntry : undefined,
+          entryDiffPct: executedOnLiveExchange && siteEntry > 0 ? ((pos.entryPrice - siteEntry) / siteEntry) * 100 : undefined,
+          exitDiffUsd: executedOnLiveExchange ? effectiveClose - siteExecPrice : undefined,
+          exitDiffPct: executedOnLiveExchange && siteExecPrice > 0 ? ((effectiveClose - siteExecPrice) / siteExecPrice) * 100 : undefined,
+          pnlDiffUsd: executedOnLiveExchange ? finalPnlUsd - sitePnlUsd : undefined,
+          roiDiffPct: executedOnLiveExchange ? finalRoiPct - siteRoiPct : undefined,
+          feeUsd: exCloseFee,
+          priceSource: exClosePriceSource,
         };
         const reversed: LivePosition = {
           ...pos,
           id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           side: nextSide,
-          entryPrice: execPrice,
-          quantity: pos.notionalUsd / execPrice,
-          liquidationPrice: computeLiquidationPrice(execPrice, nextSide, pos.leverage, 'futures'),
+          entryPrice: effectiveReopen,
+          siteEntryPrice: siteExecPrice,
+          quantity: pos.notionalUsd / effectiveReopen,
+          liquidationPrice: computeLiquidationPrice(effectiveReopen, nextSide, pos.leverage, 'futures'),
           openedAt: Date.now(),
         };
 
         setTradingBook((prev) => ({
           ...prev,
           positions: [reversed, ...prev.positions.filter((p) => p.id !== pos.id)],
-          history: [closed, ...prev.history].slice(0, 120),
+          history: mergeTradeHistoryRecords([closed, ...prev.history], [], 150),
         }));
+        if (alertOwnerKey) {
+          void syncRecordTradeHistory({ ownerKey: alertOwnerKey, trade: closed });
+        }
         showTradeFeedback(
           true,
           `پوزیشن ${pos.pairLabel} به ${nextSide === 'long' ? 'لانگ' : 'شورت'} ${pos.leverage}x معکوس شد.`
@@ -5875,6 +6132,7 @@ export default function App({
       hyperliquidLiveConnected,
       alertOwnerKey,
       showTradeFeedback,
+      markRecentManualClose,
       reconcileMexcLiveSnapshot,
       reconcileTabdealLiveSnapshot,
       reconcileBingxLiveSnapshot,
@@ -5992,7 +6250,10 @@ export default function App({
 
   const handleClearTradeHistory = useCallback(() => {
     setTradingBook((prev) => ({ ...prev, history: [] }));
-  }, []);
+    if (alertOwnerKey) {
+      void syncClearTradeHistory({ ownerKey: alertOwnerKey });
+    }
+  }, [alertOwnerKey]);
 
   const quickTradeOverlayElement = useMemo(() => {
     if (!chartStyle.showChartTradeBar) return null;
@@ -6068,6 +6329,47 @@ export default function App({
 
   const handleAddPriceAlert = useCallback(
     async (input: CreateAlertInput): Promise<{ ok: boolean; error?: string }> => {
+      // Capture temporary full chart + strategy + indicators snapshot so clicking this alert
+      // opens its exact workspace in a new tab (deleted automatically when the alert is deleted).
+      const snapState = pageSnapshotStateRef.current;
+      const tempChartSnapshot: TabFullLiveSnapshot = {
+        activePair: { ...snapState.activePair },
+        timeframe: input.timeframe || snapState.timeframe,
+        historyLimit: snapState.historyLimit,
+        script: input.kind === 'pine' && input.pineScript ? input.pineScript : snapState.script,
+        appliedScript: input.kind === 'pine' && input.pineScript ? input.pineScript : snapState.appliedScript,
+        activePresetId: snapState.activePresetId,
+        activeSavedScriptId: snapState.activeSavedScriptId,
+        activeCatalogScriptId: snapState.activeCatalogScriptId,
+        settings:
+          input.kind === 'pine' && input.pineBacktestSettings
+            ? { ...snapState.settings, ...input.pineBacktestSettings }
+            : { ...snapState.settings },
+        backtestMode: snapState.backtestMode,
+        activePanelTab: snapState.activeTab,
+        activeIndicators: snapState.activeIndicators.map((ind) => ({
+          ...ind,
+          params: { ...ind.params },
+        })),
+        chartStyle: { ...snapState.chartStyle },
+        multiChartLayout: snapState.multiChartLayout,
+        multiTileHeights: { ...snapState.multiTileHeights },
+        dockState: latestDockStateRef.current,
+        openWindows: {
+          isFloatingPineOpen: false,
+          isFloatingStrategySettingsOpen: false,
+          isFloatingScriptCatalogOpen: false,
+          isPriceAlertModalOpen: false,
+          isChartStyleModalOpen: false,
+          isIndicatorsModalOpen: false,
+          floatingSettingsId: null,
+          isTrendingOpen: false,
+          isDexPlusOpen: false,
+          isChatModalOpen: false,
+          isProfilesModalOpen: false,
+        },
+      };
+
       const nextAlert: PriceAlert = {
         id: `pa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         kind: input.kind,
@@ -6101,6 +6403,12 @@ export default function App({
         serverEnabled: input.serverEnabled,
         serverSynced: false,
         channels: input.channels,
+        exchangeTargets:
+          Array.isArray(input.exchangeTargets) && input.exchangeTargets.length > 0
+            ? input.exchangeTargets
+            : undefined,
+        chartSnapshot: tempChartSnapshot,
+        hasChartSnapshot: true,
         compoundEnabled: input.compoundEnabled,
         compoundInitialSize: input.compoundInitialSize,
         compoundCurrentSize: input.compoundInitialSize,
@@ -6130,6 +6438,24 @@ export default function App({
       return { ok: true };
     },
     [activePair, alertOwnerKey, livePrice]
+  );
+
+  const handleOpenAlertChartInNewTab = useCallback(
+    async (alert: PriceAlert) => {
+      let resolvedSnap: TabFullLiveSnapshot | null = alert.chartSnapshot ?? null;
+      if (!resolvedSnap && alert.serverEnabled) {
+        const fetched = await syncFetchAlertSnapshot({
+          ownerKey: alertOwnerKey,
+          alertId: alert.id,
+        });
+        if (fetched.ok && fetched.chartSnapshot) {
+          resolvedSnap = fetched.chartSnapshot;
+        }
+      }
+      setIsPriceAlertModalOpen(false);
+      onOpenAlertInNewTab?.(alert, resolvedSnap);
+    },
+    [alertOwnerKey, onOpenAlertInNewTab]
   );
 
   const handleTogglePriceAlert = useCallback(
@@ -6634,8 +6960,14 @@ export default function App({
     activeTab,
     activeIndicators,
     multiChartLayout,
+    activePaneIndex,
     multiTileHeights,
     chartStyle,
+    showVolume,
+    showIndicators,
+    showMarkers,
+    showForexSessions,
+    selectedTimezone,
     isFloatingPineOpen,
     isFloatingStrategySettingsOpen,
     isFloatingScriptCatalogOpen,
@@ -6662,8 +6994,14 @@ export default function App({
     activeTab,
     activeIndicators,
     multiChartLayout,
+    activePaneIndex,
     multiTileHeights,
     chartStyle,
+    showVolume,
+    showIndicators,
+    showMarkers,
+    showForexSessions,
+    selectedTimezone,
     isFloatingPineOpen,
     isFloatingStrategySettingsOpen,
     isFloatingScriptCatalogOpen,
@@ -6677,7 +7015,7 @@ export default function App({
     isProfilesModalOpen,
   };
 
-  // Apply master-backup full live state (including open floating windows!) once on restored mount
+  // Apply master-backup full live state (including multi-chart panes & open floating windows!) once on restored mount
   const appliedLiveRestoreRef = useRef(false);
   useEffect(() => {
     if (!initialLiveRestore || appliedLiveRestoreRef.current) return;
@@ -6703,11 +7041,52 @@ export default function App({
     }
     if (snap.chartStyle) setChartStyle({ ...DEFAULT_CHART_STYLE, ...snap.chartStyle });
     if (snap.multiChartLayout) {
+      const targetLayout = snap.multiChartLayout as ChartGridLayout;
+      const targetIdx = Math.max(
+        0,
+        Math.min(targetLayout - 1, Math.floor(snap.activePaneIndex ?? 0))
+      );
+      pendingRestoredMultiChartRef.current = {
+        layout: targetLayout,
+        activePaneIndex: targetIdx,
+        panes: Array.isArray(snap.multiPanes) ? snap.multiPanes : undefined,
+        createdAt: Date.now(),
+      };
       setZoomedPaneIndex(null);
-      setMultiChartLayout(snap.multiChartLayout);
+      setMultiChartLayout(targetLayout);
+      setActivePaneIndex(targetIdx);
+      if (Array.isArray(snap.multiPanes) && snap.multiPanes.length > 0) {
+        const restoredPanes = ensureSixteenPanes(snap.multiPanes, {
+          pair: snap.activePair ?? activePair,
+          timeframe: (snap.timeframe as Timeframe) ?? timeframe,
+          historyLimit: snap.historyLimit ?? historyLimit,
+          script: snap.script ?? script,
+          appliedScript: snap.appliedScript ?? appliedScript,
+          activePresetId: snap.activePresetId ?? activePresetId,
+          activeSavedScriptId: snap.activeSavedScriptId ?? null,
+          activeCatalogScriptId: snap.activeCatalogScriptId ?? null,
+          settings: snap.settings ? { ...DEFAULT_SETTINGS, ...snap.settings } : settings,
+          activeIndicators: Array.isArray(snap.activeIndicators) ? snap.activeIndicators : activeIndicators,
+          showVolume,
+          showIndicators,
+          showMarkers,
+          showForexSessions,
+          chartStyle: snap.chartStyle ? { ...DEFAULT_CHART_STYLE, ...snap.chartStyle } : chartStyle,
+          selectedTimezone,
+        });
+        setMultiPanes(restoredPanes);
+      }
     }
     if (snap.multiTileHeights && typeof snap.multiTileHeights === 'object') {
       setMultiTileHeights({ ...snap.multiTileHeights });
+      try {
+        window.localStorage.setItem(
+          multiTileHeightsStorageKey,
+          JSON.stringify(snap.multiTileHeights)
+        );
+      } catch {
+        // ignore
+      }
     }
     if (snap.dockState) {
       latestDockStateRef.current = snap.dockState;
@@ -6759,6 +7138,7 @@ export default function App({
           setActiveTab(snapshot.activePanelTab);
         }
         if (snapshot.multiChartLayout) {
+          pendingRestoredMultiChartRef.current = null;
           setZoomedPaneIndex(null);
           setMultiChartLayout(snapshot.multiChartLayout);
         }
@@ -6777,6 +7157,45 @@ export default function App({
       },
       captureFullLiveSnapshot: () => {
         const s = pageSnapshotStateRef.current;
+        const clonedPanes =
+          s.multiChartLayout > 1
+            ? multiPanesRef.current.slice(0, s.multiChartLayout).map((p, idx) =>
+                idx === s.activePaneIndex
+                  ? {
+                      ...p,
+                      index: idx,
+                      pair: { ...s.activePair },
+                      timeframe: s.timeframe,
+                      historyLimit: s.historyLimit,
+                      script: s.script,
+                      appliedScript: s.appliedScript,
+                      activePresetId: s.activePresetId,
+                      activeSavedScriptId: s.activeSavedScriptId,
+                      activeCatalogScriptId: s.activeCatalogScriptId,
+                      settings: { ...s.settings },
+                      activeIndicators: s.activeIndicators.map((ind) => ({
+                        ...ind,
+                        params: { ...ind.params },
+                      })),
+                      showVolume: s.showVolume,
+                      showIndicators: s.showIndicators,
+                      showMarkers: s.showMarkers,
+                      showForexSessions: s.showForexSessions,
+                      chartStyle: { ...s.chartStyle },
+                      selectedTimezone: s.selectedTimezone,
+                    }
+                  : {
+                      ...p,
+                      pair: { ...p.pair },
+                      settings: { ...p.settings },
+                      chartStyle: { ...p.chartStyle },
+                      activeIndicators: p.activeIndicators.map((ind) => ({
+                        ...ind,
+                        params: { ...ind.params },
+                      })),
+                    }
+              )
+            : undefined;
         return {
           activePair: { ...s.activePair },
           timeframe: s.timeframe,
@@ -6796,6 +7215,7 @@ export default function App({
           chartStyle: { ...s.chartStyle },
           multiChartLayout: s.multiChartLayout,
           multiTileHeights: { ...s.multiTileHeights },
+          ...(clonedPanes ? { multiPanes: clonedPanes, activePaneIndex: s.activePaneIndex } : {}),
           dockState: latestDockStateRef.current,
           openWindows: {
             isFloatingPineOpen: s.isFloatingPineOpen,
@@ -6838,6 +7258,21 @@ export default function App({
     },
     [handleFocusTrade, isMobileView]
   );
+
+  const handleCloseChatModal = useCallback(() => {
+    setIsChatModalOpen(false);
+    setChatGuestSupportMode(false);
+  }, []);
+
+  const handleChatAccessUpdated = useCallback(() => {
+    void refreshAccessStatus();
+  }, [refreshAccessStatus]);
+
+  const handleChatRequestSignIn = useCallback(() => {
+    setIsChatModalOpen(false);
+    setChatGuestSupportMode(false);
+    openAuthModal('login');
+  }, [openAuthModal]);
 
   const mobileToolActions: MobileToolTileAction[] = [
     ...(onOpenMobileMasterBackup
@@ -6961,6 +7396,17 @@ export default function App({
               if (!requireFeatureAccess('chat_room', 'چت روم زنده معامله‌گران')) return;
               setIsChatModalOpen(true);
             },
+          },
+        ]
+      : []),
+    ...(onToggleIptv
+      ? [
+          {
+            id: 'iptv-player',
+            label: 'پلیر IPTV',
+            icon: <Tv className="w-5 h-5" />,
+            active: isIptvOpen,
+            onClick: () => onToggleIptv(),
           },
         ]
       : []),
@@ -7420,7 +7866,7 @@ export default function App({
               {isGuest ? (
                 <VipBadge />
               ) : (
-                isFeatureVip('dex_trending') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />
+                isFeatureLocked('dex_trending') && <Lock className="w-3 h-3 opacity-70" />
               )}
             </button>
 
@@ -7600,7 +8046,7 @@ export default function App({
             ) : (
               <span>اتصال ولت (NFT)</span>
             )}
-            {!connectedWallet && isFeatureVip('wallet_nft') && !hasPremiumAccess && (
+            {!connectedWallet && isFeatureLocked('wallet_nft') && (
               <Lock className="w-3 h-3 opacity-70" />
             )}
           </button>
@@ -7730,8 +8176,8 @@ export default function App({
               layout={multiChartLayout}
               activePaneIndex={activePaneIndex}
               activePairLabel={activePair.displayPair}
-              isProVip={isFeatureVip('multi_chart_pro')}
-              hasPremiumAccess={hasPremiumAccess}
+              isProVip={isFeatureLocked('multi_chart_pro')}
+              hasPremiumAccess={!isFeatureLocked('multi_chart_pro')}
               zoomedPaneIndex={zoomedPaneIndex}
               onSelectLayout={handleSelectMultiLayout}
               onExitZoom={() => setZoomedPaneIndex(null)}
@@ -7760,7 +8206,7 @@ export default function App({
                   ({activeIndicators.length})
                 </span>
               )}
-              {isFeatureVip('indicators') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('indicators') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             <button
@@ -7778,7 +8224,7 @@ export default function App({
             >
               <Code2 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
               <span>پاین شناور</span>
-              {isFeatureVip('pine_editor') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('pine_editor') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             <button
@@ -7796,7 +8242,7 @@ export default function App({
             >
               <SlidersHorizontal className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
               <span>تنظیمات استراتژی</span>
-              {isFeatureVip('strategy_settings') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('strategy_settings') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             <button
@@ -7832,7 +8278,7 @@ export default function App({
             >
               <Rewind className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
               <span>بکتست کندل لایو</span>
-              {isFeatureVip('bar_replay') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('bar_replay') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             <button
@@ -7860,7 +8306,7 @@ export default function App({
                   ({activePairActiveAlertCount})
                 </span>
               )}
-              {isFeatureVip('price_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('price_alerts') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             <button
@@ -7878,7 +8324,7 @@ export default function App({
             >
               <BarChart3 className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
               <span>هشدار حجم</span>
-              {isFeatureVip('volume_alerts') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+              {isFeatureLocked('volume_alerts') && <Lock className="w-3 h-3 opacity-70" />}
             </button>
 
             {chatMenuEnabled && (
@@ -7897,7 +8343,23 @@ export default function App({
               >
                 <MessageSquare className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
                 <span>چت روم</span>
-                {isFeatureVip('chat_room') && !hasPremiumAccess && <Lock className="w-3 h-3 opacity-70" />}
+                {isFeatureLocked('chat_room') && <Lock className="w-3 h-3 opacity-70" />}
+              </button>
+            )}
+
+            {onToggleIptv && (
+              <button
+                type="button"
+                onClick={onToggleIptv}
+                title="پلیر IPTV سبک گوشه تصویر (پخش با پراکسی سرور)"
+                className={`inline-flex items-center gap-1 px-2 py-1 xl:px-2.5 xl:py-1.5 text-[11px] xl:text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isIptvOpen
+                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-[#1E2636] text-slate-700 dark:text-slate-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-400'
+                }`}
+              >
+                <Tv className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
+                <span>IPTV</span>
               </button>
             )}
 
@@ -8082,7 +8544,7 @@ export default function App({
                     activePair.marketType === 'hyperliquid_futures' ||
                     !d.vipOnly
                 ).map((depth) => {
-                  const isVipOption = Boolean(depth.vipOnly) && isFeatureVip('deep_history_3m');
+                  const isVipOption = Boolean(depth.vipOnly) && (isGuest ? isFeatureVip('deep_history_3m') : isFeatureLocked('deep_history_3m'));
                   const isDisabledForGuest = isVipOption && isGuest;
                   return (
                     <button
@@ -8093,13 +8555,11 @@ export default function App({
                         isVipOption
                           ? isGuest
                             ? 'مشاهده ۳,۰۰۰,۰۰۰ کندل مخصوص کاربران VIP است — ابتدا با جیمیل یا ولت وارد شوید'
-                            : !hasPremiumAccess
-                            ? 'مشاهده ۳,۰۰۰,۰۰۰ کندل مخصوص کاربران VIP است'
-                            : 'تاریخچه فوق‌عمیق تا ۳,۰۰۰,۰۰۰ کندل (VIP)'
+                            : 'دسترسی به تاریخچه ۳,۰۰۰,۰۰۰ کندل برای حساب شما قفل است'
                           : `نمایش ${depth.value.toLocaleString('en-US')} کندل روی چارت`
                       }
                       onClick={() => {
-                        if (isVipOption && !requireFeatureAccess('deep_history_3m', 'تاریخچه فوق‌عمیق 3,000,000 کندل (VIP)')) {
+                        if (Boolean(depth.vipOnly) && !requireFeatureAccess('deep_history_3m', 'تاریخچه فوق‌عمیق 3,000,000 کندل (VIP)')) {
                           return;
                         }
                         setHistoryLimit(depth.value);
@@ -8445,7 +8905,8 @@ export default function App({
 
         {(chartStyle.showTradePositionsDock ||
           tradingBook.positions.length > 0 ||
-          tradingBook.openOrders.length > 0) && (
+          tradingBook.openOrders.length > 0 ||
+          tradingBook.history.length > 0) && (
           <LivePositionsDock
             isDark={isDark}
             positions={tradingBook.positions}
@@ -8782,7 +9243,7 @@ export default function App({
         }}
         walletAddress={connectedWallet?.address ?? null}
         hasPremium={hasPremiumAccess}
-        isOptimizerVipLocked={isFeatureVip('strategy_optimizer') && !hasPremiumAccess}
+        isOptimizerVipLocked={isFeatureLocked('strategy_optimizer')}
         onRequireOptimizerAccess={() =>
           requireFeatureAccess('strategy_optimizer', 'بهینه‌ساز خودکار پارامترهای استراتژی (سرور)')
         }
@@ -8861,6 +9322,7 @@ export default function App({
         onDeleteAlert={handleDeletePriceAlert}
         onUpdateChannels={setAlertChannels}
         onTestBrowserAlert={handleTestBrowserAlert}
+        onOpenAlertInNewTab={onOpenAlertInNewTab ? handleOpenAlertChartInNewTab : undefined}
         tabBadgeLabel={tabBadgeLabel}
       />
 
@@ -8958,18 +9420,11 @@ export default function App({
 
       <ChatRoomModal
         isOpen={isChatModalOpen}
-        onClose={() => {
-          setIsChatModalOpen(false);
-          setChatGuestSupportMode(false);
-        }}
+        onClose={handleCloseChatModal}
         walletAddress={connectedWallet?.address ?? null}
         guestSupportMode={chatGuestSupportMode}
-        onAccessUpdated={() => void refreshAccessStatus()}
-        onRequestSignIn={() => {
-          setIsChatModalOpen(false);
-          setChatGuestSupportMode(false);
-          openAuthModal('login');
-        }}
+        onAccessUpdated={handleChatAccessUpdated}
+        onRequestSignIn={handleChatRequestSignIn}
       />
 
       {isMobileView && (

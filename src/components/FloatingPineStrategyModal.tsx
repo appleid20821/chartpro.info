@@ -43,11 +43,13 @@ import type { SavedPineScript } from '../lib/userStorage';
 import type { PineCatalogScript } from '../types/access';
 import { STRATEGY_PRESETS } from '../lib/presets';
 import { EntryCandleFilterControl } from './EntryCandleFilterControl';
+import { EntryFiltersSuite } from './EntryFiltersSuite';
 import {
   formatEntryCandleRuleFa,
   getActiveEntryCandleRules,
   normalizeEntryCandleFilterLogic,
 } from '../lib/entryCandleFilter';
+import { formatEntryFiltersSummaryFa } from '../lib/entryFilters';
 import {
   extractPineParameters,
   updatePineParameterInCode,
@@ -64,6 +66,7 @@ import {
   type ExchangeWebhookPresetId,
 } from '../lib/exchangeWebhooks';
 import { ExchangeOrderTypesSection } from './ExchangeOrderTypesSection';
+import { CompoundPctInput } from './CompoundPctInput';
 import {
   dispatchRemoteAlertChannels,
   requestBrowserNotificationPermission,
@@ -2329,7 +2332,21 @@ export function FloatingPineStrategyModal({
               <EntryCandleFilterControl
                 settings={settings}
                 onSettingsChange={onSettingsChange}
-                filteredCount={result?.metrics.filteredEntryCount ?? 0}
+                filteredCount={
+                  result?.metrics.filteredEntryBreakdown?.candleSize ??
+                  result?.metrics.filteredEntryCount ??
+                  0
+                }
+                showFilteredCount={Boolean(result && !result.error)}
+                compact
+                isDark={isDark}
+              />
+
+              {/* 5 Pro Entry Filters Suite (Post-SL Cooldown, ATR%, Volume Ratio, Session/Time, EMA & ADX) */}
+              <EntryFiltersSuite
+                settings={settings}
+                onSettingsChange={onSettingsChange}
+                breakdown={result?.metrics.filteredEntryBreakdown}
                 showFilteredCount={Boolean(result && !result.error)}
                 compact
                 isDark={isDark}
@@ -2473,24 +2490,34 @@ export function FloatingPineStrategyModal({
 
               {(() => {
                 const activeCandleRules = getActiveEntryCandleRules(settings);
-                if (activeCandleRules.length === 0) return null;
+                const activeProFiltersFa = formatEntryFiltersSummaryFa(settings);
+                if (activeCandleRules.length === 0 && activeProFiltersFa.length === 0) return null;
                 const logic = normalizeEntryCandleFilterLogic(settings.entryCandleFilterLogic);
                 return (
                   <div
-                    className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold ${
+                    className={`flex items-start gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold ${
                       isDark
                         ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
                         : 'border-amber-300 bg-amber-50 text-amber-800'
                     }`}
                   >
-                    <SlidersHorizontal className="w-3 h-3 shrink-0" />
-                    <span>
-                      فیلتر کندل ورود فعال است: اگر{' '}
-                      {activeCandleRules
-                        .map((r) => `(${formatEntryCandleRuleFa(r)})`)
-                        .join(logic === 'all' ? ' و همزمان ' : ' یا ')}{' '}
-                      باشد، پوزیشن باز نمی‌شود و آلارم به صرافی ارسال نمی‌گردد.
-                    </span>
+                    <SlidersHorizontal className="w-3 h-3 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      {activeCandleRules.length > 0 && (
+                        <div>
+                          فیلتر کندل ورود: اگر{' '}
+                          {activeCandleRules
+                            .map((r) => `(${formatEntryCandleRuleFa(r)})`)
+                            .join(logic === 'all' ? ' و همزمان ' : ' یا ')}{' '}
+                          باشد، ورود لغو می‌شود.
+                        </div>
+                      )}
+                      {activeProFiltersFa.length > 0 && (
+                        <div>
+                          فیلترهای هوشمند فعال: {activeProFiltersFa.join(' · ')}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })()}
@@ -2865,9 +2892,15 @@ export function FloatingPineStrategyModal({
                           </button>
                         ))}
                       </div>
-                      <div className="flex items-center gap-1">
-                        <span className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>برگشت سود:</span>
-                        {([50, 75, 100] as const).map((pct) => (
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <span className={`text-[9.5px] ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>برگشت سود (۱-۱۰۰٪):</span>
+                        <CompoundPctInput
+                          value={channels.exchangeWebhook.compoundReinvestPct ?? 100}
+                          onChange={(pct) => updateExchangeConfig({ compoundReinvestPct: pct })}
+                          isDark={isDark}
+                          size="xs"
+                        />
+                        {([25, 50, 75, 100] as const).map((pct) => (
                           <button
                             key={pct}
                             type="button"

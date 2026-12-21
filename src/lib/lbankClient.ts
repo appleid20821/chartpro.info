@@ -144,7 +144,20 @@ export async function executeLBankManualTrade(params: {
   orderSizeUnit?: LBankOrderSizeUnit;
   isExit?: boolean;
   closedDirection?: 'long' | 'short';
-}): Promise<{ ok: boolean; orderId?: string; summaryFa?: string; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  orderId?: string;
+  summaryFa?: string;
+  error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+}> {
   try {
     const res = await fetch('/api/lbank/trade/order', {
       method: 'POST',
@@ -172,11 +185,31 @@ export async function executeLBankManualTrade(params: {
       orderId?: string;
       summaryFa?: string;
       error?: string;
+      executedPrice?: number;
+      filledQty?: number;
+      notionalUsd?: number;
+      marginUsd?: number;
+      leverage?: number;
+      realizedPnlUsd?: number;
+      feeUsd?: number;
+      priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
     };
     if (!res.ok || !json.ok) {
       return { ok: false, error: json.error || `خطای HTTP ${res.status}` };
     }
-    return { ok: true, orderId: json.orderId, summaryFa: json.summaryFa };
+    return {
+      ok: true,
+      orderId: json.orderId,
+      summaryFa: json.summaryFa,
+      executedPrice: json.executedPrice,
+      filledQty: json.filledQty,
+      notionalUsd: json.notionalUsd,
+      marginUsd: json.marginUsd,
+      leverage: json.leverage,
+      realizedPnlUsd: json.realizedPnlUsd,
+      feeUsd: json.feeUsd,
+      priceSource: json.priceSource,
+    };
   } catch {
     return { ok: false, error: 'عدم دسترسی به سرور برای ثبت سفارش مستقیم LBank.' };
   }

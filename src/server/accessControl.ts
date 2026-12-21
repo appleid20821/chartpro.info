@@ -87,7 +87,10 @@ import type {
   SiteFeaturePolicyPayload,
   TokenGateChainOption,
   UserAccessStatus,
+  UserFeatureOverrideInput,
+  UserFeatureOverridesMap,
 } from '../types/access.ts';
+import type { ChatFeatureCatalogItem } from '../types/chat.ts';
 
 const OWNER_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'appleid20821@gmail.com')
   .trim()
@@ -137,6 +140,7 @@ interface StoredAccessUser {
   manualTier: 'auto' | 'free' | 'premium';
   manualPremiumEndsAtMs: number | null;
   note: string;
+  featureOverrides?: UserFeatureOverridesMap;
 }
 
 interface StoredConnectedWallet {
@@ -630,6 +634,13 @@ export interface AccessControlHandle {
   checkRequestCanUseFeature: (req: Request, featureId: SiteFeatureId) => Promise<boolean>;
   isChatMenuEnabled: () => boolean;
   isFeatureVip: (featureId: SiteFeatureId) => boolean;
+  canUserUseFeature: (
+    email: string | null,
+    hasPremium: boolean,
+    isAdmin: boolean,
+    featureId: SiteFeatureId
+  ) => boolean;
+  getChatFeatureCatalog: () => ChatFeatureCatalogItem[];
   onChatMenuEnabledChange: (listener: (enabled: boolean) => void) => () => void;
   resolveRequestChatAuth: (
     req: { headers: Record<string, string | string[] | undefined> },
@@ -651,6 +662,7 @@ export interface AccessControlHandle {
     effectiveTier: 'free' | 'trial' | 'premium';
     manualTier: 'auto' | 'free' | 'premium';
     isOwnerAdmin: boolean;
+    featureOverrides: UserFeatureOverridesMap;
   }[];
   adminSetUserTierDirect: (
     email: string,
@@ -658,6 +670,11 @@ export interface AccessControlHandle {
     durationDays?: number,
     permanent?: boolean
   ) => { ok: true; newRole: 'admin' | 'vip' | 'member' } | { ok: false; error: string };
+  adminSetUserFeatureOverridesDirect: (
+    email: string,
+    overrides: Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>,
+    replaceAll?: boolean
+  ) => { ok: true; featureOverrides: UserFeatureOverridesMap } | { ok: false; error: string };
   isEmailOrWalletAdmin: (identifier: string) => boolean;
 }
 
@@ -781,6 +798,35 @@ export function registerAccessControlRoutes(
     const def = SITE_FEATURE_BY_ID.get(featureId);
     if (!def) return false;
     return resolveFeatureItem(def).effectiveAccess === 'vip';
+  };
+
+  const sanitizeFeatureOverrides = (raw: unknown): UserFeatureOverridesMap => {
+    if (!raw || typeof raw !== 'object') return {};
+    const out: UserFeatureOverridesMap = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!SITE_FEATURE_BY_ID.has(k as SiteFeatureId)) continue;
+      if (v === 'allow' || v === 'deny') {
+        out[k as SiteFeatureId] = v;
+      }
+    }
+    return out;
+  };
+
+  const resolveUserFeatureAccess = (
+    email: string | null,
+    hasPremium: boolean,
+    isAdminFlag: boolean,
+    featureId: SiteFeatureId
+  ): boolean => {
+    if (isAdminFlag) return true;
+    const normEmail = email ? email.trim().toLowerCase() : null;
+    if (normEmail) {
+      const ov = state.users[normEmail]?.featureOverrides?.[featureId];
+      if (ov === 'allow') return true;
+      if (ov === 'deny') return false;
+    }
+    if (!isFeatureVipNow(featureId)) return true;
+    return hasPremium;
   };
 
   const buildEffectiveFeatureMap = (): Record<SiteFeatureId, SiteFeatureAccessMode> => {
@@ -1149,6 +1195,7 @@ export function registerAccessControlRoutes(
       chatMenuEnabled: state.chatMenuEnabled !== false,
       tabLimits: normalizeTabLimits(state.tabLimits),
       featureGates: buildEffectiveFeatureMap(),
+      featureOverrides: isAdmin ? {} : sanitizeFeatureOverrides(userRec?.featureOverrides),
     };
   };
 
@@ -1404,6 +1451,7 @@ export function registerAccessControlRoutes(
           hasServerPassword: Boolean(srvInfo),
           emailVerified: srvInfo ? srvInfo.emailVerified : u.source === 'firebase',
           passwordUpdatedAtMs: srvInfo ? srvInfo.passwordUpdatedAtMs : null,
+          featureOverrides: sanitizeFeatureOverrides(u.featureOverrides),
         };
       })
       .sort((a, b) => {
@@ -2691,11 +2739,35 @@ export function registerAccessControlRoutes(
   return {
     checkRequestHasPremium,
     checkRequestCanUseFeature: async (req: Request, featureId: SiteFeatureId): Promise<boolean> => {
-      if (!isFeatureVipNow(featureId)) return true;
-      return checkRequestHasPremium(req);
+      syncServerAccountsIntoState();
+      const identity = await resolveVerifiedIdentity(req);
+      const adminActor = await resolveAdminActor(req, identity);
+      const headerWallet =
+        typeof req.headers['x-wallet-address'] === 'string'
+          ? req.headers['x-wallet-address'].trim()
+          : '';
+      const validWallet = EVM_ADDRESS_RE.test(headerWallet) ? headerWallet : null;
+      const status = computeEffectiveAccess(identity?.email ?? null, validWallet, adminActor);
+      return resolveUserFeatureAccess(status.email, status.hasPremium, status.isAdmin, featureId);
     },
     isChatMenuEnabled: () => state.chatMenuEnabled !== false,
     isFeatureVip: (featureId: SiteFeatureId) => isFeatureVipNow(featureId),
+    canUserUseFeature: (
+      email: string | null,
+      hasPremium: boolean,
+      isAdminFlag: boolean,
+      featureId: SiteFeatureId
+    ): boolean => resolveUserFeatureAccess(email, hasPremium, isAdminFlag, featureId),
+    getChatFeatureCatalog: (): ChatFeatureCatalogItem[] => {
+      const now = Date.now();
+      return SITE_FEATURE_CATALOG.map((def) => ({
+        id: def.id,
+        label: def.label,
+        description: def.description,
+        category: def.category,
+        globalAccess: resolveFeatureItem(def, now).effectiveAccess,
+      }));
+    },
     onChatMenuEnabledChange: (listener: (enabled: boolean) => void) => {
       chatEnabledListeners.add(listener);
       return () => {
@@ -2775,6 +2847,7 @@ export function registerAccessControlRoutes(
       effectiveTier: 'free' | 'trial' | 'premium';
       manualTier: 'auto' | 'free' | 'premium';
       isOwnerAdmin: boolean;
+      featureOverrides: UserFeatureOverridesMap;
     }[] => {
       syncServerAccountsIntoState();
       const byEmail = new Map<
@@ -2786,6 +2859,7 @@ export function registerAccessControlRoutes(
           effectiveTier: 'free' | 'trial' | 'premium';
           manualTier: 'auto' | 'free' | 'premium';
           isOwnerAdmin: boolean;
+          featureOverrides: UserFeatureOverridesMap;
         }
       >();
 
@@ -2798,6 +2872,7 @@ export function registerAccessControlRoutes(
         effectiveTier: 'premium',
         manualTier: 'auto',
         isOwnerAdmin: true,
+        featureOverrides: {},
       });
 
       for (const a of state.adminEmails) {
@@ -2809,6 +2884,7 @@ export function registerAccessControlRoutes(
           effectiveTier: 'premium',
           manualTier: 'auto',
           isOwnerAdmin: false,
+          featureOverrides: {},
         });
       }
 
@@ -2825,6 +2901,7 @@ export function registerAccessControlRoutes(
           effectiveTier: eff.effectiveTier,
           manualTier: u.manualTier,
           isOwnerAdmin: em === OWNER_ADMIN_EMAIL,
+          featureOverrides: sanitizeFeatureOverrides(u.featureOverrides),
         });
       }
 
@@ -2887,6 +2964,55 @@ export function registerAccessControlRoutes(
       persistState();
       const eff = computeEffectiveAccess(email, null);
       return { ok: true, newRole: eff.isAdmin ? 'admin' : eff.hasPremium ? 'vip' : 'member' };
+    },
+    adminSetUserFeatureOverridesDirect: (
+      emailRaw: string,
+      overrides: Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>,
+      replaceAll = false
+    ): { ok: true; featureOverrides: UserFeatureOverridesMap } | { ok: false; error: string } => {
+      const email = emailRaw.trim().toLowerCase();
+      if (!EMAIL_RE.test(email) || email.length > 254) {
+        return { ok: false, error: 'آدرس ایمیل کاربر معتبر نیست.' };
+      }
+      if (email === OWNER_ADMIN_EMAIL || isEmailAdmin(email)) {
+        return { ok: false, error: 'امکانات مدیران سایت همیشه به صورت کامل باز است.' };
+      }
+      const now = Date.now();
+      let rec = state.users[email];
+      if (!rec) {
+        rec = {
+          email,
+          displayName: email.split('@')[0] || 'کاربر',
+          source: 'admin',
+          firstSeenAtMs: now,
+          lastSeenAtMs: now,
+          trialEndsAtMs: now + TRIAL_DURATION_MS,
+          manualTier: 'auto',
+          manualPremiumEndsAtMs: null,
+          note: '',
+        };
+        state.users[email] = rec;
+      }
+
+      const next: UserFeatureOverridesMap = replaceAll
+        ? {}
+        : sanitizeFeatureOverrides(rec.featureOverrides);
+
+      if (overrides && typeof overrides === 'object') {
+        for (const [k, v] of Object.entries(overrides)) {
+          if (!SITE_FEATURE_BY_ID.has(k as SiteFeatureId)) continue;
+          const fid = k as SiteFeatureId;
+          if (v === 'allow' || v === 'deny') {
+            next[fid] = v;
+          } else if (v === 'inherit') {
+            delete next[fid];
+          }
+        }
+      }
+
+      rec.featureOverrides = next;
+      persistState();
+      return { ok: true, featureOverrides: { ...next } };
     },
     isEmailOrWalletAdmin: (identifier: string): boolean => {
       const norm = identifier.trim().toLowerCase();

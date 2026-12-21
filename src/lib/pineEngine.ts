@@ -20,6 +20,7 @@ import {
   getActiveEntryCandleRules,
   normalizeEntryCandleFilterLogic,
 } from './entryCandleFilter.ts';
+import { normalizeEntryFilters } from './entryFilters.ts';
 
 type SeriesVal = Float64Array; // length === candles.length, NaN for unavailable
 type BoolSeries = Uint8Array; // 0 or 1 for compact memory & speed at 300k bars
@@ -245,6 +246,51 @@ function calcATR(high: SeriesVal, low: SeriesVal, close: SeriesVal, length: numb
     }
   }
   return calcRMA(tr, length);
+}
+
+// Wilder's ADX matching TradingView ta.dmi(length, length)
+function calcADX(high: SeriesVal, low: SeriesVal, close: SeriesVal, length: number): SeriesVal {
+  const n = close.length;
+  const len = Math.max(2, Math.round(length));
+  const tr = new Float64Array(n);
+  const plusDM = new Float64Array(n);
+  const minusDM = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const h = high[i];
+    const l = low[i];
+    if (i === 0) {
+      tr[i] = h - l;
+      plusDM[i] = 0;
+      minusDM[i] = 0;
+    } else {
+      const prevClose = close[i - 1];
+      const a = h - l;
+      const b = Math.abs(h - prevClose);
+      const d = Math.abs(l - prevClose);
+      tr[i] = a >= b ? (a >= d ? a : d) : b >= d ? b : d;
+      const upMove = h - high[i - 1];
+      const downMove = low[i - 1] - l;
+      plusDM[i] = upMove > downMove && upMove > 0 ? upMove : 0;
+      minusDM[i] = downMove > upMove && downMove > 0 ? downMove : 0;
+    }
+  }
+  const rmaTr = calcRMA(tr, len);
+  const rmaPlus = calcRMA(plusDM, len);
+  const rmaMinus = calcRMA(minusDM, len);
+  const dx = new Float64Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    const t = rmaTr[i];
+    if (!Number.isFinite(t)) continue;
+    if (t <= 0) {
+      dx[i] = 0;
+      continue;
+    }
+    const pdi = (100 * rmaPlus[i]) / t;
+    const mdi = (100 * rmaMinus[i]) / t;
+    const sum = pdi + mdi;
+    dx[i] = sum > 0 ? (100 * Math.abs(pdi - mdi)) / sum : 0;
+  }
+  return calcRMA(dx, len);
 }
 
 // O(n) rolling variance for 300k bars
@@ -4146,6 +4192,8 @@ function runPineBacktestCore(
   const posSizeMode = settings.positionSizeMode === 'fixed_usd' ? 'fixed_usd' : 'percent';
   const posSizeUsd = Math.max(1, Number(settings.positionSizeUsd ?? settings.initialCapital * posSizeFraction));
   const compoundProfit = Boolean(settings.compoundProfit);
+  const compoundProfitRatio =
+    Math.max(1, Math.min(100, Number(settings.compoundProfitPct ?? 100) || 100)) / 100;
 
   const trailEnabled = Boolean(settings.trailingStopEnabled);
   const trailType = settings.trailingStopType ?? 'percent';
@@ -4183,7 +4231,52 @@ function runPineBacktestCore(
 
   const activeCandleRules = getActiveEntryCandleRules(settings);
   const candleFilterLogic = normalizeEntryCandleFilterLogic(settings.entryCandleFilterLogic);
+  const proFilters = normalizeEntryFilters(settings.entryFilters);
+  const cooldownCfg = proFilters.postSlCooldown;
+  const atrVolCfg = proFilters.atrVolatility;
+  const volRatioCfg = proFilters.volumeRatio;
+  const sessCfg = proFilters.sessionTime;
+  const trendCfg = proFilters.trendAdx;
+
+  const atrVolActive = atrVolCfg.enabled && (atrVolCfg.minAtrPct > 0 || atrVolCfg.maxAtrPct > 0);
+  const volRatioActive = volRatioCfg.enabled && (volRatioCfg.minRatio > 0 || volRatioCfg.maxRatio > 0);
+  const sessActive = sessCfg.enabled && (sessCfg.hoursUtc.length > 0 || sessCfg.daysUtc.length > 0);
+  const trendEmaActive = trendCfg.enabled && trendCfg.emaEnabled;
+  const trendAdxActive =
+    trendCfg.enabled && trendCfg.adxEnabled && (trendCfg.minAdx > 0 || trendCfg.maxAdx > 0);
+
+  const filterAtrSeries = atrVolActive ? calcATR(high, low, close, atrVolCfg.period) : null;
+  const filterVolSmaSeries = volRatioActive ? calcSMA(volume, volRatioCfg.maPeriod) : null;
+  const filterEmaSeries = trendEmaActive ? calcEMA(close, trendCfg.emaPeriod) : null;
+  const filterAdxSeries = trendAdxActive ? calcADX(high, low, close, trendCfg.adxPeriod) : null;
+
+  const sessHasHours = sessActive && sessCfg.hoursUtc.length > 0;
+  const sessHasDays = sessActive && sessCfg.daysUtc.length > 0;
+  const sessHourFlags = sessHasHours ? new Uint8Array(24) : null;
+  const sessDayFlags = sessHasDays ? new Uint8Array(7) : null;
+  if (sessHourFlags) {
+    for (const h of sessCfg.hoursUtc) {
+      if (h >= 0 && h < 24) sessHourFlags[h] = 1;
+    }
+  }
+  if (sessDayFlags) {
+    for (const d of sessCfg.daysUtc) {
+      if (d >= 0 && d < 7) sessDayFlags[d] = 1;
+    }
+  }
+
+  let consecutiveSlStreak = 0;
+  let cooldownUntilBar = -1;
+
   let filteredEntryCount = 0;
+  const filteredBreakdown = {
+    candleSize: 0,
+    postSlCooldown: 0,
+    atrVolatility: 0,
+    volumeRatio: 0,
+    sessionTime: 0,
+    trendAdx: 0,
+  };
 
   const isEntryCandleTooLarge = (
     cOpen: number,
@@ -4232,6 +4325,120 @@ function runPineBacktestCore(
     }
 
     return candleFilterLogic === 'all';
+  };
+
+  const isEntryBlockedByFilters = (
+    dir: 'long' | 'short',
+    barIdx: number,
+    barTimeSec: number,
+    cOpen: number,
+    cHigh: number,
+    cLow: number,
+    cClose: number
+  ): boolean => {
+    // 1. Multi-rule Entry Candle Size filter
+    if (isEntryCandleTooLarge(cOpen, cHigh, cLow, cClose)) {
+      filteredEntryCount++;
+      filteredBreakdown.candleSize++;
+      return true;
+    }
+
+    // 2. Post-SL Cooldown filter
+    if (cooldownCfg.enabled && barIdx <= cooldownUntilBar) {
+      filteredEntryCount++;
+      filteredBreakdown.postSlCooldown++;
+      return true;
+    }
+
+    // 3. Session / Time-of-Day & Weekday filter (UTC)
+    if (sessActive) {
+      const dt = new Date(barTimeSec * 1000);
+      const hourMatch = sessHourFlags ? sessHourFlags[dt.getUTCHours()] === 1 : false;
+      const dayMatch = sessDayFlags ? sessDayFlags[dt.getUTCDay()] === 1 : false;
+      if (sessCfg.mode === 'block') {
+        if ((sessHasHours && hourMatch) || (sessHasDays && dayMatch)) {
+          filteredEntryCount++;
+          filteredBreakdown.sessionTime++;
+          return true;
+        }
+      } else {
+        // 'allow': must match selected hours (if any) AND selected days (if any)
+        if ((sessHasHours && !hourMatch) || (sessHasDays && !dayMatch)) {
+          filteredEntryCount++;
+          filteredBreakdown.sessionTime++;
+          return true;
+        }
+      }
+    }
+
+    // 4. ATR% Volatility filter
+    if (filterAtrSeries) {
+      const atrVal = filterAtrSeries[barIdx];
+      const refPrice = cClose > 0 ? cClose : cOpen;
+      if (Number.isFinite(atrVal) && refPrice > 0) {
+        const atrPct = (atrVal / refPrice) * 100;
+        if (
+          (atrVolCfg.minAtrPct > 0 && atrPct < atrVolCfg.minAtrPct) ||
+          (atrVolCfg.maxAtrPct > 0 && atrPct > atrVolCfg.maxAtrPct)
+        ) {
+          filteredEntryCount++;
+          filteredBreakdown.atrVolatility++;
+          return true;
+        }
+      }
+    }
+
+    // 5. Relative Volume Ratio filter
+    if (filterVolSmaSeries) {
+      const volSma = filterVolSmaSeries[barIdx];
+      const barVol = volume[barIdx];
+      if (Number.isFinite(volSma) && volSma > 0 && Number.isFinite(barVol) && barVol >= 0) {
+        const ratio = barVol / volSma;
+        if (
+          (volRatioCfg.minRatio > 0 && ratio < volRatioCfg.minRatio) ||
+          (volRatioCfg.maxRatio > 0 && ratio > volRatioCfg.maxRatio)
+        ) {
+          filteredEntryCount++;
+          filteredBreakdown.volumeRatio++;
+          return true;
+        }
+      }
+    }
+
+    // 6. EMA Trend & ADX Strength filter
+    if (filterEmaSeries) {
+      const emaVal = filterEmaSeries[barIdx];
+      if (Number.isFinite(emaVal)) {
+        const allowByEma =
+          trendCfg.emaMode === 'with_trend'
+            ? dir === 'long'
+              ? cClose >= emaVal
+              : cClose <= emaVal
+            : dir === 'long'
+              ? cClose <= emaVal
+              : cClose >= emaVal;
+        if (!allowByEma) {
+          filteredEntryCount++;
+          filteredBreakdown.trendAdx++;
+          return true;
+        }
+      }
+    }
+    if (filterAdxSeries) {
+      const adxVal = filterAdxSeries[barIdx];
+      if (Number.isFinite(adxVal)) {
+        if (
+          (trendCfg.minAdx > 0 && adxVal < trendCfg.minAdx) ||
+          (trendCfg.maxAdx > 0 && adxVal > trendCfg.maxAdx)
+        ) {
+          filteredEntryCount++;
+          filteredBreakdown.trendAdx++;
+          return true;
+        }
+      }
+    }
+
+    return false;
   };
 
   // Precompute ATR series only when ATR/Chandelier trailing stop is active
@@ -4336,6 +4543,18 @@ function runPineBacktestCore(
     } else {
       grossLoss += Math.abs(netPnl);
       losingTrades++;
+    }
+
+    // Track Post-SL Cooldown streak
+    if (reason === 'حد ضرر' || reason === 'لیکویید') {
+      consecutiveSlStreak++;
+      if (cooldownCfg.enabled && consecutiveSlStreak >= cooldownCfg.consecutiveSlCount) {
+        const nextUntil = exitBar + cooldownCfg.cooldownBars;
+        if (nextUntil > cooldownUntilBar) cooldownUntilBar = nextUntil;
+        consecutiveSlStreak = 0;
+      }
+    } else if (reason === 'حد سود' || reason === 'استاپ تریل' || (reason === 'سیگنال' && netPnl >= 0)) {
+      consecutiveSlStreak = 0;
     }
 
     if (reason === 'لیکویید') {
@@ -4443,7 +4662,7 @@ function runPineBacktestCore(
     let marginToUse: number;
     if (posSizeMode === 'fixed_usd') {
       const baseStake = compoundProfit
-        ? posSizeUsd + Math.max(0, equity - settings.initialCapital)
+        ? posSizeUsd + Math.max(0, equity - settings.initialCapital) * compoundProfitRatio
         : posSizeUsd;
       marginToUse = Math.min(equity, Math.max(minViableEquity, baseStake));
     } else {
@@ -4782,9 +5001,7 @@ function runPineBacktestCore(
             closePosition(barClose, barTime, i, 'سیگنال');
           }
           if (canOpenLong && !portfolio.position) {
-            if (isEntryCandleTooLarge(barOpen, barHigh, barLow, barClose)) {
-              filteredEntryCount++;
-            } else {
+            if (!isEntryBlockedByFilters('long', i, barTime, barOpen, barHigh, barLow, barClose)) {
               openPosition('long', barClose, barTime, i);
             }
           }
@@ -4793,9 +5010,7 @@ function runPineBacktestCore(
             closePosition(barClose, barTime, i, 'سیگنال');
           }
           if (canOpenShort && !portfolio.position) {
-            if (isEntryCandleTooLarge(barOpen, barHigh, barLow, barClose)) {
-              filteredEntryCount++;
-            } else {
+            if (!isEntryBlockedByFilters('short', i, barTime, barOpen, barHigh, barLow, barClose)) {
               openPosition('short', barClose, barTime, i);
             }
           }
@@ -4946,6 +5161,7 @@ function runPineBacktestCore(
       liquidationCount,
       totalLiquidatedLoss,
       filteredEntryCount,
+      filteredEntryBreakdown: filteredBreakdown,
     },
     trades: cappedTrades,
     equityCurve: downsampleEquityCurve(

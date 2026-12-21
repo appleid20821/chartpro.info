@@ -6,9 +6,15 @@ import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { notifyAdminSupportTelegram } from './mailAndSupportStore.ts';
 import type {
+  SiteFeatureId,
+  UserFeatureOverrideInput,
+  UserFeatureOverridesMap,
+} from '../types/access.ts';
+import type {
   ChatBootstrapPayload,
   ChatDirectoryUser,
   ChatDmThread,
+  ChatFeatureCatalogItem,
   ChatFileMeta,
   ChatGuestSupportThread,
   ChatHistoryEntry,
@@ -30,6 +36,7 @@ const SAFE_FILE_ID_RE = /^cf_[a-f0-9]{24}$/;
 const SAFE_GUEST_ID_RE = /^g_[a-f0-9]{16}$/;
 const GUEST_SUPPORT_COOKIE_NAME = 'ethlab_guest_sid';
 const GUEST_WS_TICKET_TTL_MS = 5 * 60 * 1000;
+const MEMBER_WS_TICKET_TTL_MS = 15 * 60 * 1000;
 
 const VALID_GIFT_IDS = new Set([
   'crown_gold',
@@ -83,6 +90,13 @@ export const DEFAULT_CHAT_ROOMS: ChatRoom[] = [
 export interface ChatAccessBridge {
   isChatMenuEnabled: () => boolean;
   isFeatureVip: (featureId: 'chat_room') => boolean;
+  canUserUseFeature: (
+    email: string | null,
+    hasPremium: boolean,
+    isAdmin: boolean,
+    featureId: SiteFeatureId
+  ) => boolean;
+  getChatFeatureCatalog: () => ChatFeatureCatalogItem[];
   onChatMenuEnabledChange: (listener: (enabled: boolean) => void) => () => void;
   resolveRequestChatAuth: (
     req: { headers: Record<string, string | string[] | undefined> },
@@ -104,6 +118,7 @@ export interface ChatAccessBridge {
     effectiveTier: 'free' | 'trial' | 'premium';
     manualTier: 'auto' | 'free' | 'premium';
     isOwnerAdmin: boolean;
+    featureOverrides: UserFeatureOverridesMap;
   }[];
   adminSetUserTierDirect: (
     email: string,
@@ -111,6 +126,11 @@ export interface ChatAccessBridge {
     durationDays?: number,
     permanent?: boolean
   ) => { ok: true; newRole: 'admin' | 'vip' | 'member' } | { ok: false; error: string };
+  adminSetUserFeatureOverridesDirect: (
+    email: string,
+    overrides: Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>,
+    replaceAll?: boolean
+  ) => { ok: true; featureOverrides: UserFeatureOverridesMap } | { ok: false; error: string };
   isEmailOrWalletAdmin: (identifier: string) => boolean;
 }
 
@@ -317,6 +337,10 @@ export function registerChatSystem(
 
   const persistState = () => {
     try {
+      const dir = path.dirname(storePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
       const tmp = `${storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
       fs.renameSync(tmp, storePath);
@@ -392,7 +416,12 @@ export function registerChatSystem(
   ): boolean => {
     if (!user.authenticated) return false;
     if (!accessBridge.isChatMenuEnabled() && !user.isAdmin) return false;
-    if (!user.isAdmin && accessBridge.isFeatureVip('chat_room') && user.role !== 'vip') return false;
+    if (
+      !user.isAdmin &&
+      !accessBridge.canUserUseFeature(user.email, user.role === 'vip', user.isAdmin, 'chat_room')
+    ) {
+      return false;
+    }
     if (user.isAdmin) return true; // Admins silently access ALL rooms, DMs & guest support threads
     if (isUserKicked(user.email)) return false;
 
@@ -405,8 +434,11 @@ export function registerChatSystem(
 
     const dmPair = parseDmParticipants(channelId);
     if (dmPair) {
-      if (user.role !== 'vip') return false; // Only VIPs & Admins have private DM inbox
-      return dmPair.includes(user.email.toLowerCase());
+      const meLower = user.email.toLowerCase();
+      if (!dmPair.includes(meLower)) return false;
+      const otherEmail = dmPair[0] === meLower ? dmPair[1] : dmPair[0];
+      // Any authenticated user (VIP or Free) can read private DMs with an Admin
+      return accessBridge.isEmailOrWalletAdmin(otherEmail);
     }
     return false;
   };
@@ -414,15 +446,26 @@ export function registerChatSystem(
   const canUserWriteChannel = (
     user: { authenticated: boolean; email: string; role: ChatRole; isAdmin: boolean },
     channelId: string
-  ): { ok: true; isPermanent: boolean; isAdminToAdmin: boolean; channelType: 'room' | 'dm' | 'support' } | { ok: false; error: string; status: number } => {
+  ):
+    | {
+        ok: true;
+        isPermanent: boolean;
+        isAdminToAdmin: boolean;
+        otherIsAdmin: boolean;
+        channelType: 'room' | 'dm' | 'support';
+      }
+    | { ok: false; error: string; status: number } => {
     if (!user.authenticated) {
       return { ok: false, error: 'برای ارسال پیام ابتدا وارد حساب کاربری خود شوید.', status: 401 };
     }
     if (!accessBridge.isChatMenuEnabled() && !user.isAdmin) {
       return { ok: false, error: 'چت روم توسط مدیر سایت غیرفعال شده است.', status: 503 };
     }
-    if (!user.isAdmin && accessBridge.isFeatureVip('chat_room') && user.role !== 'vip') {
-      return { ok: false, error: 'دسترسی به چت روم در حال حاضر ویژه کاربران VIP است.', status: 403 };
+    if (
+      !user.isAdmin &&
+      !accessBridge.canUserUseFeature(user.email, user.role === 'vip', user.isAdmin, 'chat_room')
+    ) {
+      return { ok: false, error: 'دسترسی شما به چت روم فعال نیست.', status: 403 };
     }
     if (!user.isAdmin) {
       const kick = getActiveKick(user.email);
@@ -446,6 +489,7 @@ export function registerChatSystem(
         ok: true,
         isPermanent: room.permanent,
         isAdminToAdmin: room.access === 'admin',
+        otherIsAdmin: room.access === 'admin',
         channelType: 'room',
       };
     }
@@ -460,14 +504,8 @@ export function registerChatSystem(
       const otherIsAdmin = accessBridge.isEmailOrWalletAdmin(otherEmail);
       const bothAdmin = user.isAdmin && otherIsAdmin;
 
-      if (!user.isAdmin) {
-        // Non-admin sender MUST be VIP AND talking to an Admin
-        if (user.role !== 'vip') {
-          return { ok: false, error: 'صندوق پیام خصوصی مخصوص کاربران VIP و مدیران است.', status: 403 };
-        }
-        if (!otherIsAdmin) {
-          return { ok: false, error: 'کاربران VIP فقط می‌توانند با مدیران سایت پیام خصوصی داشته باشند.', status: 403 };
-        }
+      if (!user.isAdmin && !otherIsAdmin) {
+        return { ok: false, error: 'کاربران فقط می‌توانند با مدیران سایت پیام خصوصی داشته باشند.', status: 403 };
       }
 
       // Ensure DM thread metadata exists
@@ -486,6 +524,7 @@ export function registerChatSystem(
         ok: true,
         isPermanent: bothAdmin, // Admin-to-Admin DMs NEVER expire!
         isAdminToAdmin: bothAdmin,
+        otherIsAdmin,
         channelType: 'dm',
       };
     }
@@ -502,6 +541,7 @@ export function registerChatSystem(
         ok: true,
         isPermanent: false,
         isAdminToAdmin: false,
+        otherIsAdmin: false,
         channelType: 'support',
       };
     }
@@ -512,8 +552,47 @@ export function registerChatSystem(
   // ---------------- WebSocket Real-Time Hub ----------------
   const clients = new Set<ConnectedChatSocket>();
   const guestWsTickets = new Map<string, { guestId: string; expiresAtMs: number }>();
+  const memberWsTickets = new Map<
+    string,
+    {
+      email: string;
+      displayName: string;
+      isAdmin: boolean;
+      isOwnerAdmin: boolean;
+      hasPremium: boolean;
+      role: ChatRole;
+      expiresAtMs: number;
+    }
+  >();
   const guestRateBuckets = new Map<string, { count: number; resetAtMs: number }>();
   const wss = new WebSocketServer({ noServer: true });
+
+  const issueMemberWsTicket = (auth: {
+    email: string;
+    displayName: string;
+    isAdmin: boolean;
+    isOwnerAdmin: boolean;
+    hasPremium: boolean;
+    role: ChatRole;
+  }): string => {
+    const now = Date.now();
+    if (memberWsTickets.size > 1500) {
+      for (const [k, v] of memberWsTickets.entries()) {
+        if (v.expiresAtMs <= now) memberWsTickets.delete(k);
+      }
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    memberWsTickets.set(ticket, {
+      email: auth.email.toLowerCase(),
+      displayName: auth.displayName,
+      isAdmin: auth.isAdmin,
+      isOwnerAdmin: auth.isOwnerAdmin,
+      hasPremium: auth.hasPremium,
+      role: auth.role,
+      expiresAtMs: now + MEMBER_WS_TICKET_TTL_MS,
+    });
+    return ticket;
+  };
 
   const checkGuestRateLimit = (bucketKey: string, maxRequests: number, windowMs: number): boolean => {
     const now = Date.now();
@@ -738,11 +817,37 @@ export function registerChatSystem(
         };
 
         if (data.type === 'auth') {
-          const auth = await accessBridge.resolveRequestChatAuth(
+          let auth = await accessBridge.resolveRequestChatAuth(
             { headers: req.headers },
             typeof data.token === 'string' ? data.token : undefined,
             typeof data.walletAddress === 'string' ? data.walletAddress : undefined
           );
+          // Fallback to short-lived server-issued WS ticket when cookies are not forwarded on WS upgrade (e.g., cross-site iframe/proxy)
+          if (!auth.authenticated && typeof data.wsTicket === 'string' && data.wsTicket.trim()) {
+            const ticketRec = memberWsTickets.get(data.wsTicket.trim());
+            if (ticketRec && ticketRec.expiresAtMs > Date.now()) {
+              const liveAdmin = accessBridge.isEmailOrWalletAdmin(ticketRec.email);
+              const liveUser = accessBridge
+                .listUsersForChat()
+                .find((u) => u.email.toLowerCase() === ticketRec.email);
+              const isAdminLive = liveAdmin;
+              const hasPremiumLive = isAdminLive || (liveUser ? liveUser.role !== 'member' : ticketRec.hasPremium);
+              const roleLive: ChatRole = isAdminLive
+                ? 'admin'
+                : liveUser
+                ? liveUser.role
+                : ticketRec.role;
+              auth = {
+                authenticated: true,
+                email: ticketRec.email,
+                displayName: liveUser?.displayName || ticketRec.displayName,
+                isAdmin: isAdminLive,
+                isOwnerAdmin: isAdminLive && ticketRec.isOwnerAdmin,
+                hasPremium: hasPremiumLive,
+                role: roleLive,
+              };
+            }
+          }
           clearTimeout(authTimeout);
           if (!auth.authenticated) {
             ws.send(JSON.stringify({ type: 'chat:auth_error', error: 'ابتدا وارد حساب کاربری خود شوید.' }));
@@ -754,9 +859,12 @@ export function registerChatSystem(
             ws.close(4008, 'Chat disabled');
             return;
           }
-          if (!auth.isAdmin && accessBridge.isFeatureVip('chat_room') && auth.role !== 'vip') {
-            ws.send(JSON.stringify({ type: 'chat:auth_error', error: 'چت روم در حال حاضر ویژه کاربران VIP است.' }));
-            ws.close(4003, 'VIP required');
+          if (
+            !auth.isAdmin &&
+            !accessBridge.canUserUseFeature(auth.email, auth.hasPremium, auth.isAdmin, 'chat_room')
+          ) {
+            ws.send(JSON.stringify({ type: 'chat:auth_error', error: 'دسترسی شما به چت روم فعال نیست.' }));
+            ws.close(4003, 'Chat access denied');
             return;
           }
           if (clientRec) {
@@ -881,7 +989,7 @@ export function registerChatSystem(
   const buildDirectory = (forAdmin: boolean): ChatDirectoryUser[] => {
     const users = accessBridge.listUsersForChat();
     return users
-      .filter((u) => (forAdmin ? true : u.role === 'admin')) // VIPs only need Admins list to DM; Admins see everyone
+      .filter((u) => (forAdmin ? true : u.role === 'admin')) // Regular/VIP users see Admins to DM & send files; Admins see everyone
       .map((u) => {
         const mod = state.moderation[u.email.toLowerCase()];
         const activeKick = getActiveKick(u.email);
@@ -896,6 +1004,7 @@ export function registerChatSystem(
           kickedUntilMs: activeKick?.kickedUntilMs ?? null,
           permanentKick: Boolean(activeKick?.permanentKick),
           kickReason: activeKick?.kickReason ?? '',
+          featureOverrides: forAdmin ? u.featureOverrides : undefined,
         };
       });
   };
@@ -1023,12 +1132,13 @@ export function registerChatSystem(
       return;
     }
 
-    const visibleRooms = getVisibleRoomsForRole(auth.isAdmin, auth.role);
+    const chatAllowed =
+      auth.isAdmin || accessBridge.canUserUseFeature(auth.email, auth.hasPremium, auth.isAdmin, 'chat_room');
+    const visibleRooms = chatAllowed ? getVisibleRoomsForRole(auth.isAdmin, auth.role) : [];
 
-    const { myDms, observedDms } =
-      auth.isAdmin || auth.role === 'vip'
-        ? buildDmList(auth.email, auth.isAdmin)
-        : { myDms: [], observedDms: [] };
+    const { myDms, observedDms } = chatAllowed
+      ? buildDmList(auth.email, auth.isAdmin)
+      : { myDms: [], observedDms: [] };
 
     const adminFiles = auth.isAdmin
       ? Object.values(state.adminFiles).sort((a, b) => b.uploadedAtMs - a.uploadedAtMs)
@@ -1039,6 +1149,7 @@ export function registerChatSystem(
     res.json({
       chatEnabled,
       chatVipOnly,
+      chatAllowed,
       me: {
         authenticated: true,
         email: auth.email,
@@ -1053,12 +1164,39 @@ export function registerChatSystem(
       rooms: visibleRooms,
       dms: myDms,
       adminObservedDms: observedDms,
-      directory: auth.isAdmin || auth.role === 'vip' ? buildDirectory(auth.isAdmin) : [],
+      directory: chatAllowed ? buildDirectory(auth.isAdmin) : [],
       onlineUsers: buildPublicOnlineList(),
       adminFiles,
       supportThreads: auth.isAdmin ? buildSupportThreadsList() : [],
+      featureCatalog: auth.isAdmin ? accessBridge.getChatFeatureCatalog() : undefined,
+      wsTicket: chatAllowed ? issueMemberWsTicket(auth) : undefined,
       retentionDays: 7,
     } satisfies ChatBootstrapPayload);
+  });
+
+  // POST /api/chat/ws-ticket (Issues a fresh short-lived WS auth ticket for authenticated chat users)
+  app.post('/api/chat/ws-ticket', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const auth = await accessBridge.resolveRequestChatAuth(req);
+    if (!auth.authenticated) {
+      res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید.' });
+      return;
+    }
+    if (!accessBridge.isChatMenuEnabled() && !auth.isAdmin) {
+      res.status(503).json({ error: 'چت روم توسط مدیر سایت غیرفعال شده است.' });
+      return;
+    }
+    if (
+      !auth.isAdmin &&
+      !accessBridge.canUserUseFeature(auth.email, auth.hasPremium, auth.isAdmin, 'chat_room')
+    ) {
+      res.status(403).json({ error: 'دسترسی شما به چت روم فعال نیست.' });
+      return;
+    }
+    res.json({ ok: true, wsTicket: issueMemberWsTicket(auth) });
   });
 
   // GET /api/chat/channels/:channelId/messages
@@ -1113,8 +1251,11 @@ export function registerChatSystem(
       res.status(503).json({ error: 'چت روم توسط مدیر سایت غیرفعال شده است.' });
       return;
     }
-    if (!auth.isAdmin && auth.role !== 'vip') {
-      res.status(403).json({ error: 'صندوق پیام خصوصی فقط برای کاربران VIP و مدیران فعال است.' });
+    if (
+      !auth.isAdmin &&
+      !accessBridge.canUserUseFeature(auth.email, auth.hasPremium, auth.isAdmin, 'chat_room')
+    ) {
+      res.status(403).json({ error: 'دسترسی شما به چت روم فعال نیست.' });
       return;
     }
     if (!auth.isAdmin && isUserKicked(auth.email)) {
@@ -1131,7 +1272,7 @@ export function registerChatSystem(
 
     const targetIsAdmin = accessBridge.isEmailOrWalletAdmin(targetEmail);
     if (!auth.isAdmin && !targetIsAdmin) {
-      res.status(403).json({ error: 'کاربران VIP فقط می‌توانند به مدیران سایت پیام خصوصی ارسال کنند.' });
+      res.status(403).json({ error: 'کاربران فقط می‌توانند به مدیران سایت پیام خصوصی و فایل ارسال کنند.' });
       return;
     }
 
@@ -1396,7 +1537,7 @@ export function registerChatSystem(
     broadcastMessage(msg);
   };
 
-  // POST /api/chat/admin-files (Admin-only permanent file sharing on server)
+  // POST /api/chat/admin-files (Admins -> anyone/any channel; VIP & Free users -> strictly DM with Admin)
   app.post(
     '/api/chat/admin-files',
     express.json({ limit: '16mb' }),
@@ -1406,8 +1547,8 @@ export function registerChatSystem(
         return;
       }
       const auth = await accessBridge.resolveRequestChatAuth(req);
-      if (!auth.authenticated || !auth.isAdmin) {
-        res.status(403).json({ error: 'ارسال و نگهداری فایل روی سرور فقط برای مدیران سایت مجاز است.' });
+      if (!auth.authenticated) {
+        res.status(401).json({ error: 'برای ارسال فایل ابتدا وارد حساب کاربری خود شوید.' });
         return;
       }
 
@@ -1421,10 +1562,24 @@ export function registerChatSystem(
 
       const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
       const check = canUserWriteChannel(auth, channelId);
-      if (!check.ok || !check.isAdminToAdmin) {
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+
+      // Admins can send files in any writable channel (rooms, DMs with anyone, support threads).
+      // Non-admin users (both VIP and Free) can ONLY send files in a private DM with an Admin.
+      if (!auth.isAdmin && !(check.channelType === 'dm' && check.otherIsAdmin)) {
         res.status(403).json({
-          error: 'ارسال فایل فقط در چت خصوصی بین مدیران یا اتاق اختصاصی مدیران مجاز است.',
+          error: 'ارسال فایل برای کاربران فقط در چت خصوصی با مدیر سایت مجاز است.',
         });
+        return;
+      }
+
+      const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 300) : '';
+      if (!auth.isAdmin && caption && containsForbiddenLink(caption)) {
+        const strikeResult = applyLinkStrike(auth.email, auth.displayName, auth.role, channelId);
+        res.status(strikeResult.httpStatus).json(strikeResult.payload);
         return;
       }
 
@@ -1471,34 +1626,41 @@ export function registerChatSystem(
       };
       state.adminFiles[fileId] = fileMeta;
 
-      const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 300) : '';
       const msg: ChatMessage = {
         id: `m_${now.toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
         channelId,
         channelType: check.channelType,
         senderEmail: auth.email.toLowerCase(),
         senderName: auth.displayName,
-        senderRole: 'admin',
+        senderRole: auth.role,
         kind: 'file',
         text: caption || `فایل ارسال شد: ${safeName}`,
         file: fileMeta,
         createdAtMs: now,
-        expiresAtMs: null, // Admin files & admin-to-admin messages NEVER expire
+        expiresAtMs: check.isPermanent
+          ? null
+          : check.channelType === 'support'
+          ? now + THIRTY_DAYS_MS
+          : now + SEVEN_DAYS_MS,
       };
 
+      const supportGid = parseSupportGuestId(channelId);
+      if (supportGid && state.guestSupportThreads[supportGid]) {
+        state.guestSupportThreads[supportGid].updatedAtMs = now;
+        state.guestSupportThreads[supportGid].unreadForAdmin = 0;
+      }
+
       appendMessageAndBroadcast(msg);
+      if (supportGid) {
+        broadcastSupportThreadsUpdated();
+      }
       broadcastToAdmins({ type: 'chat:file_shared', file: fileMeta });
       res.status(201).json({ ok: true, file: fileMeta, message: msg });
     }
   );
 
-  // GET /api/chat/admin-files/:fileId (Admin-only download from server storage)
+  // GET /api/chat/admin-files/:fileId (Authorized participants, uploader, admins, or matching guest support owner)
   app.get('/api/chat/admin-files/:fileId', async (req: Request, res: Response) => {
-    const auth = await accessBridge.resolveRequestChatAuth(req);
-    if (!auth.authenticated || !auth.isAdmin) {
-      res.status(403).json({ error: 'دانلود فایل‌های مدیران فقط برای مدیران سایت مجاز است.' });
-      return;
-    }
     const fileId = String(req.params.fileId || '').trim();
     if (!SAFE_FILE_ID_RE.test(fileId)) {
       res.status(400).json({ error: 'شناسه فایل نامعتبر است.' });
@@ -1509,6 +1671,29 @@ export function registerChatSystem(
       res.status(404).json({ error: 'فایل مورد نظر یافت نشد.' });
       return;
     }
+
+    const auth = await accessBridge.resolveRequestChatAuth(req);
+    let canDownload = false;
+    if (auth.authenticated) {
+      if (
+        auth.isAdmin ||
+        meta.uploadedBy === auth.email.toLowerCase() ||
+        canUserReadChannel(auth, meta.channelId)
+      ) {
+        canDownload = true;
+      }
+    }
+    if (!canDownload && parseSupportGuestId(meta.channelId)) {
+      const guestThread = resolveGuestThreadFromCookieHeader(req.headers.cookie);
+      if (guestThread && guestThread.id === meta.channelId) {
+        canDownload = true;
+      }
+    }
+    if (!canDownload) {
+      res.status(403).json({ error: 'شما مجوز دانلود این فایل را ندارید.' });
+      return;
+    }
+
     const resolved = path.resolve(filesDir, fileId);
     if (!resolved.startsWith(filesDir + path.sep) || !fs.existsSync(resolved)) {
       res.status(404).json({ error: 'فایل روی سرور موجود نیست.' });
@@ -1560,8 +1745,20 @@ export function registerChatSystem(
       messageId: removed.id,
       channelId: removed.channelId,
     });
+    const supportGuestId = parseSupportGuestId(removed.channelId);
     for (const c of clients) {
-      if (c.ws.readyState === WebSocket.OPEN) c.ws.send(payload);
+      if (c.ws.readyState !== WebSocket.OPEN) continue;
+      if (supportGuestId) {
+        if (c.isAdmin || c.guestSupportId === supportGuestId) c.ws.send(payload);
+      } else if (
+        !c.guestSupportId &&
+        canUserReadChannel(
+          { authenticated: true, email: c.email, role: c.role, isAdmin: c.isAdmin },
+          removed.channelId
+        )
+      ) {
+        c.ws.send(payload);
+      }
     }
     res.json({ ok: true });
   });
@@ -1747,6 +1944,71 @@ export function registerChatSystem(
     notifyUserSockets(email, { type: 'chat:role_updated', role: result.newRole });
     broadcastPresence();
     res.json({ ok: true, newRole: result.newRole, directory: buildDirectory(true) });
+  });
+
+  // POST /api/chat/admin/user-features (Admin opens/closes individual site features per user right inside Chat)
+  app.post('/api/chat/admin/user-features', async (req: Request, res: Response) => {
+    if (!verifyMutationCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+    const auth = await accessBridge.resolveRequestChatAuth(req);
+    if (!auth.authenticated || !auth.isAdmin) {
+      res.status(403).json({ error: 'فقط مدیران سایت مجاز به ویرایش امکانات کاربران هستند.' });
+      return;
+    }
+
+    const body = req.body as {
+      email?: unknown;
+      overrides?: unknown;
+      replaceAll?: unknown;
+    };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!email) {
+      res.status(400).json({ error: 'ایمیل کاربر نامعتبر است.' });
+      return;
+    }
+    const rawOverrides =
+      body.overrides && typeof body.overrides === 'object'
+        ? (body.overrides as Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>)
+        : {};
+    const replaceAll = body.replaceAll === true;
+
+    const result = accessBridge.adminSetUserFeatureOverridesDirect(email, rawOverrides, replaceAll);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const overrideKeys = Object.entries(result.featureOverrides);
+    const allowCount = overrideKeys.filter(([, v]) => v === 'allow').length;
+    const denyCount = overrideKeys.filter(([, v]) => v === 'deny').length;
+    pushHistory({
+      eventType: 'feature_override',
+      channelId: 'moderation',
+      channelLabel: 'امکانات اختصاصی کاربر',
+      actorEmail: auth.email.toLowerCase(),
+      actorName: auth.displayName,
+      actorRole: 'admin',
+      targetEmail: email,
+      summary:
+        overrideKeys.length === 0
+          ? `بازگشت امکانات اختصاصی ${email} به حالت پیش‌فرض سایت`
+          : `ویرایش امکانات ${email} (${allowCount} باز اختصاصی، ${denyCount} بسته اختصاصی)`,
+      createdAtMs: Date.now(),
+    });
+    persistState();
+
+    notifyUserSockets(email, {
+      type: 'chat:features_updated',
+      featureOverrides: result.featureOverrides,
+    });
+    res.json({
+      ok: true,
+      email,
+      featureOverrides: result.featureOverrides,
+      directory: buildDirectory(true),
+    });
   });
 
   // GET /api/chat/admin/history (Admin full searchable chat & moderation history)
@@ -2050,6 +2312,113 @@ export function registerChatSystem(
       message: msg,
     });
   });
+
+  // POST /api/chat/support/files (Guest uploads a file directly to Admins in their isolated support thread)
+  app.post(
+    '/api/chat/support/files',
+    express.json({ limit: '16mb' }),
+    (req: Request, res: Response) => {
+      if (!verifyMutationCsrf(req)) {
+        res.status(403).json({ error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      if (!checkGuestRateLimit(`gfile:${clientIp}`, 10, 10 * 60 * 1000)) {
+        res.status(429).json({ error: 'تعداد فایل‌های ارسالی زیاد است. لطفاً کمی صبر کنید.' });
+        return;
+      }
+      pruneExpiredMessages();
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        dataBase64?: unknown;
+        caption?: unknown;
+        guestName?: unknown;
+      };
+
+      const rawB64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      const cleanB64 = rawB64.includes(',') ? rawB64.split(',').pop() || '' : rawB64;
+      if (!cleanB64) {
+        res.status(400).json({ error: 'محتوای فایل خالی است.' });
+        return;
+      }
+
+      const fileBuffer = Buffer.from(cleanB64, 'base64');
+      if (fileBuffer.length === 0 || fileBuffer.length > MAX_ADMIN_FILE_BYTES) {
+        res.status(400).json({ error: 'حجم فایل باید بین ۱ بایت تا حداکثر ۱۰ مگابایت باشد.' });
+        return;
+      }
+
+      const thread = ensureOrCreateGuestSupportThread(req, res, body.guestName);
+      const fileId = `cf_${crypto.randomBytes(12).toString('hex')}`;
+      const targetPath = path.resolve(filesDir, fileId);
+      if (!targetPath.startsWith(filesDir + path.sep)) {
+        res.status(400).json({ error: 'مسیر ذخیره فایل نامعتبر است.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, fileBuffer);
+
+      const now = Date.now();
+      const safeName = sanitizeDownloadFilename(
+        typeof body.fileName === 'string' ? body.fileName : 'file.bin'
+      );
+      const mimeType =
+        typeof body.mimeType === 'string' && body.mimeType.length <= 120
+          ? body.mimeType
+          : 'application/octet-stream';
+      const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 300) : '';
+
+      const fileMeta: ChatFileMeta = {
+        fileId,
+        originalName: safeName,
+        sizeBytes: fileBuffer.length,
+        mimeType,
+        uploadedBy: `guest:${thread.guestId}`,
+        uploadedByName: thread.guestName,
+        uploadedAtMs: now,
+        channelId: thread.id,
+      };
+      state.adminFiles[fileId] = fileMeta;
+
+      thread.unreadForAdmin = (thread.unreadForAdmin || 0) + 1;
+      thread.updatedAtMs = now;
+
+      const msg: ChatMessage = {
+        id: `m_${now.toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
+        channelId: thread.id,
+        channelType: 'support',
+        senderEmail: `guest:${thread.guestId}`,
+        senderName: thread.guestName,
+        senderRole: 'guest',
+        kind: 'file',
+        text: caption || `فایل ارسال شد: ${safeName}`,
+        file: fileMeta,
+        createdAtMs: now,
+        expiresAtMs: now + THIRTY_DAYS_MS,
+      };
+
+      appendMessageAndBroadcast(msg);
+      broadcastSupportThreadsUpdated();
+      broadcastToAdmins({ type: 'chat:file_shared', file: fileMeta });
+
+      void notifyAdminSupportTelegram(cacheDir, {
+        guestName: thread.guestName,
+        guestId: thread.guestId,
+        text: `📎 فایل ارسال شد: ${safeName}${caption ? ` — ${caption}` : ''}`,
+        createdAtMs: now,
+      });
+
+      res.status(201).json({
+        ok: true,
+        channelId: thread.id,
+        guestId: thread.guestId,
+        guestName: thread.guestName,
+        file: fileMeta,
+        message: msg,
+      });
+    }
+  );
 
   // POST /api/chat/admin/support/:guestId/read (Admin marks guest support thread as read)
   app.post('/api/chat/admin/support/:guestId/read', async (req: Request, res: Response) => {

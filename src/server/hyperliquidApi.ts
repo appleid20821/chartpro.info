@@ -81,6 +81,13 @@ export interface HyperliquidOrderExecutionInput {
   leverageOverride?: number;
   marginModeOverride?: HyperliquidMarginMode;
   orderSizeUnitOverride?: HyperliquidOrderSizeUnit;
+  credentialOverride?: {
+    accountAddress: string;
+    apiPrivateKeyHex: string;
+    orderSizeUnit: HyperliquidOrderSizeUnit;
+    leverage: number;
+    marginMode: HyperliquidMarginMode;
+  };
 }
 
 export interface HyperliquidOrderExecutionResult {
@@ -90,6 +97,24 @@ export interface HyperliquidOrderExecutionResult {
   alreadyClosed?: boolean;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 export interface HyperliquidLivePositionSnapshot {
@@ -363,6 +388,61 @@ function getDecryptedCredentials(ownerHash: string): {
     apiWalletAddress,
     record,
   };
+}
+
+export function getDecryptedHyperliquidLegacyRecord(ownerHash: string): {
+  accountAddress: string;
+  apiPrivateKeyHex: string;
+  apiWalletAddress: string;
+  orderSizeUnit: HyperliquidOrderSizeUnit;
+  leverage: number;
+  marginMode: HyperliquidMarginMode;
+  updatedAt: number;
+} | null {
+  const c = getDecryptedCredentials(ownerHash);
+  if (!c) return null;
+  return {
+    accountAddress: c.accountAddress,
+    apiPrivateKeyHex: c.apiPrivateKeyHex,
+    apiWalletAddress: c.apiWalletAddress,
+    orderSizeUnit: c.record.orderSizeUnit,
+    leverage: c.record.leverage,
+    marginMode: c.record.marginMode,
+    updatedAt: c.record.updatedAt,
+  };
+}
+
+export function setHyperliquidActiveCredentialsFromProfile(
+  ownerHash: string,
+  params: {
+    accountAddress: string;
+    apiPrivateKeyHex: string;
+    orderSizeUnit: HyperliquidOrderSizeUnit;
+    leverage: number;
+    marginMode: HyperliquidMarginMode;
+  }
+): void {
+  if (!ownerHash || !activeEncKey) return;
+  const privHex = normalizePrivateKeyHex(params.apiPrivateKeyHex);
+  if (!privHex) return;
+  const apiWalletAddress = deriveAddressFromPrivateKey(privHex);
+  const accountAddress = normalizeEthAddress(params.accountAddress) || apiWalletAddress;
+  const idx = cachedRecords.findIndex((r) => r.ownerHash === ownerHash);
+  const next: HyperliquidCredentialRecord = {
+    ownerHash,
+    accountAddress,
+    apiPrivateKeyEnc: encryptSecret(privHex, activeEncKey),
+    apiWalletAddress,
+    accountAddressMasked: maskEthAddress(accountAddress),
+    orderSizeUnit: normalizeSizeUnit(params.orderSizeUnit),
+    leverage: clampLeverage(params.leverage),
+    marginMode: normalizeMarginMode(params.marginMode),
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) cachedRecords[idx] = next;
+  else cachedRecords.push(next);
+  livePositionsCache.delete(ownerHash);
+  persistStore();
 }
 
 export function hasHyperliquidCredentials(ownerHash: string): boolean {
@@ -1385,6 +1465,8 @@ export async function fetchHyperliquidLivePositionsForOwner(
 function extractHlOrderResult(response: unknown): {
   ok: boolean;
   orderId?: string;
+  avgPx?: number;
+  totalSz?: number;
   error?: string;
 } {
   if (!response || typeof response !== 'object') return { ok: true };
@@ -1396,11 +1478,15 @@ function extractHlOrderResult(response: unknown): {
     return { ok: false, error: first.error.trim() };
   }
   const resting = first.resting as { oid?: number | string } | undefined;
-  const filled = first.filled as { oid?: number | string } | undefined;
+  const filled = first.filled as { oid?: number | string; avgPx?: string | number; totalSz?: string | number } | undefined;
   const oid = resting?.oid ?? filled?.oid;
+  const avgPx = filled?.avgPx !== undefined ? parseFiniteNum(filled.avgPx) : 0;
+  const totalSz = filled?.totalSz !== undefined ? parseFiniteNum(filled.totalSz) : 0;
   return {
     ok: true,
     orderId: oid !== undefined && oid !== null ? String(oid) : undefined,
+    avgPx: avgPx > 0 ? avgPx : undefined,
+    totalSz: totalSz > 0 ? totalSz : undefined,
   };
 }
 
@@ -1411,7 +1497,30 @@ export async function executeHyperliquidOrder(
     return { ok: false, status: 400, error: 'شناسه کاربر برای ارسال سفارش به Hyperliquid مشخص نیست.' };
   }
 
-  const creds = await ensureDecryptedCredentials(input.ownerHash);
+  const creds = input.credentialOverride
+    ? (() => {
+        const privHex = normalizePrivateKeyHex(input.credentialOverride.apiPrivateKeyHex);
+        if (!privHex) return null;
+        const apiWalletAddress = deriveAddressFromPrivateKey(privHex);
+        const accountAddress = normalizeEthAddress(input.credentialOverride.accountAddress) || apiWalletAddress;
+        return {
+          accountAddress,
+          apiPrivateKeyHex: privHex,
+          apiWalletAddress,
+          record: {
+            ownerHash: input.ownerHash!,
+            accountAddress,
+            apiPrivateKeyEnc: '',
+            apiWalletAddress,
+            accountAddressMasked: maskEthAddress(accountAddress),
+            orderSizeUnit: input.credentialOverride.orderSizeUnit,
+            leverage: input.credentialOverride.leverage,
+            marginMode: input.credentialOverride.marginMode,
+            updatedAt: Date.now(),
+          },
+        };
+      })()
+    : await ensureDecryptedCredentials(input.ownerHash);
   if (!creds) {
     return {
       ok: false,
@@ -1568,10 +1677,27 @@ export async function executeHyperliquidOrder(
     }
 
     livePositionsCache.delete(input.ownerHash);
+    const executedPrice = parsedClose.avgPx ?? (orderType === 'limit' ? targetPrice : hlMid > 0 ? hlMid : refPrice);
+    const filledQty = parsedClose.totalSz ?? existingPos.absQty;
+    const effLev = existingPos.leverage || safeLeverage;
+    const closeNotional = filledQty > 0 && executedPrice > 0 ? filledQty * executedPrice : undefined;
+    const closeMargin = closeNotional && effLev > 0 ? closeNotional / effLev : existingPos.marginUsd || undefined;
+    const realizedPnlUsd =
+      existingPos.entryPrice > 0 && executedPrice > 0 && filledQty > 0
+        ? (existingPos.side === 'long' ? executedPrice - existingPos.entryPrice : existingPos.entryPrice - executedPrice) *
+          filledQty
+        : undefined;
     return {
       ok: true,
       status: 200,
       orderId: parsedClose.orderId,
+      executedPrice: executedPrice > 0 ? executedPrice : undefined,
+      filledQty: filledQty > 0 ? filledQty : undefined,
+      notionalUsd: closeNotional,
+      marginUsd: closeMargin,
+      leverage: effLev,
+      realizedPnlUsd,
+      priceSource: parsedClose.avgPx ? 'exchange_fill' : 'estimated',
       summaryFa: `پوزیشن ${existingPos.side === 'long' ? 'Long' : 'Short'} روی ${meta.name} در Hyperliquid بسته شد (${formattedSize} ${meta.name}${parsedClose.orderId ? ` · #${parsedClose.orderId}` : ''})`,
     };
   }
@@ -1599,6 +1725,7 @@ export async function executeHyperliquidOrder(
 
   const incomingDir: 'long' | 'short' = input.action === 'buy' ? 'long' : 'short';
   let reversedOppositeNote = '';
+  let reversedClose: HyperliquidOrderExecutionResult['reversedClose'];
 
   // Close opposite open position first so strategy reversals flip cleanly
   if (existingPos && existingPos.side !== incomingDir && existingPos.absQty > 0) {
@@ -1625,8 +1752,24 @@ export async function executeHyperliquidOrder(
       },
       apiPrivateKeyHex
     ).catch(() => null);
-    if (closeOpposite?.ok && extractHlOrderResult(closeOpposite.response).ok) {
+    const parsedOppClose = closeOpposite?.ok ? extractHlOrderResult(closeOpposite.response) : null;
+    if (parsedOppClose?.ok) {
       reversedOppositeNote = ` (پوزیشن ${existingPos.side === 'long' ? 'Long' : 'Short'} قبلی بسته شد)`;
+      const oppExitPx = parsedOppClose.avgPx ?? (hlMid > 0 ? hlMid : refPrice);
+      const oppQty = parsedOppClose.totalSz ?? existingPos.absQty;
+      reversedClose = {
+        direction: existingPos.side,
+        entryPrice: existingPos.entryPrice > 0 ? existingPos.entryPrice : undefined,
+        exitPrice: oppExitPx > 0 ? oppExitPx : undefined,
+        quantity: oppQty > 0 ? oppQty : undefined,
+        leverage: existingPos.leverage || safeLeverage,
+        realizedPnlUsd:
+          existingPos.entryPrice > 0 && oppExitPx > 0 && oppQty > 0
+            ? (existingPos.side === 'long' ? oppExitPx - existingPos.entryPrice : existingPos.entryPrice - oppExitPx) *
+              oppQty
+            : undefined,
+        priceSource: parsedOppClose.avgPx ? 'exchange_fill' : 'estimated',
+      };
     }
   }
 
@@ -1683,11 +1826,22 @@ export async function executeHyperliquidOrder(
   }
 
   livePositionsCache.delete(input.ownerHash);
+  const openFillPx = parsedOpen.avgPx ?? (orderType === 'limit' ? targetPrice : hlMid > 0 ? hlMid : refPrice);
+  const openFillQty = parsedOpen.totalSz ?? numericQty;
+  const openNotional = openFillQty > 0 && openFillPx > 0 ? openFillQty * openFillPx : notionalUsd;
+  const openMargin = openNotional && safeLeverage > 0 ? openNotional / safeLeverage : undefined;
   const dirLabel = isBuy ? 'Long (خرید)' : 'Short (فروش)';
   return {
     ok: true,
     status: 200,
     orderId: parsedOpen.orderId,
+    executedPrice: openFillPx > 0 ? openFillPx : undefined,
+    filledQty: openFillQty > 0 ? openFillQty : undefined,
+    notionalUsd: openNotional,
+    marginUsd: openMargin,
+    leverage: safeLeverage,
+    priceSource: parsedOpen.avgPx ? 'exchange_fill' : 'estimated',
+    reversedClose,
     summaryFa: `سفارش ${dirLabel} ${orderType === 'limit' ? 'Limit' : 'Market'} روی ${meta.name} در Hyperliquid ثبت شد (${formattedQty} ${meta.name} · اهرم ${safeLeverage}x${parsedOpen.orderId ? ` · #${parsedOpen.orderId}` : ''})${reversedOppositeNote}`,
   };
 }

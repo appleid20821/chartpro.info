@@ -74,6 +74,13 @@ export interface BingxOrderExecutionInput {
   leverageOverride?: number;
   marginModeOverride?: BingxMarginMode;
   orderSizeUnitOverride?: BingxOrderSizeUnit;
+  credentialOverride?: {
+    apiKey: string;
+    apiSecret: string;
+    orderSizeUnit: BingxOrderSizeUnit;
+    leverage: number;
+    marginMode: BingxMarginMode;
+  };
 }
 
 export interface BingxOrderExecutionResult {
@@ -83,6 +90,24 @@ export interface BingxOrderExecutionResult {
   alreadyClosed?: boolean;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 export interface BingxLivePositionSnapshot {
@@ -321,6 +346,54 @@ function getDecryptedCredentials(ownerHash: string): {
   const apiSecret = decryptSecret(rec.apiSecretEnc, activeEncKey);
   if (!apiKey || !apiSecret) return null;
   return { apiKey, apiSecret, record: rec };
+}
+
+export function getDecryptedBingxLegacyRecord(ownerHash: string): {
+  apiKey: string;
+  apiSecret: string;
+  orderSizeUnit: BingxOrderSizeUnit;
+  leverage: number;
+  marginMode: BingxMarginMode;
+  updatedAt: number;
+} | null {
+  const c = getDecryptedCredentials(ownerHash);
+  if (!c) return null;
+  return {
+    apiKey: c.apiKey,
+    apiSecret: c.apiSecret,
+    orderSizeUnit: c.record.orderSizeUnit,
+    leverage: c.record.leverage,
+    marginMode: c.record.marginMode,
+    updatedAt: c.record.updatedAt,
+  };
+}
+
+export function setBingxActiveCredentialsFromProfile(
+  ownerHash: string,
+  params: {
+    apiKey: string;
+    apiSecret: string;
+    orderSizeUnit: BingxOrderSizeUnit;
+    leverage: number;
+    marginMode: BingxMarginMode;
+  }
+): void {
+  if (!ownerHash || !activeEncKey) return;
+  const idx = cachedRecords.findIndex((r) => r.ownerHash === ownerHash);
+  const next: BingxCredentialRecord = {
+    ownerHash,
+    apiKeyEnc: encryptSecret(params.apiKey, activeEncKey),
+    apiSecretEnc: encryptSecret(params.apiSecret, activeEncKey),
+    apiKeyMasked: maskApiKey(params.apiKey),
+    orderSizeUnit: normalizeSizeUnit(params.orderSizeUnit),
+    leverage: clampLeverage(params.leverage),
+    marginMode: normalizeMarginMode(params.marginMode),
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) cachedRecords[idx] = next;
+  else cachedRecords.push(next);
+  livePositionsCache.delete(ownerHash);
+  persistStore();
 }
 
 export function hasBingxCredentials(ownerHash: string): boolean {
@@ -1070,7 +1143,22 @@ export async function executeBingxOrder(
     };
   }
 
-  const creds = getDecryptedCredentials(input.ownerHash);
+  const creds = input.credentialOverride
+    ? {
+        apiKey: input.credentialOverride.apiKey,
+        apiSecret: input.credentialOverride.apiSecret,
+        record: {
+          ownerHash: input.ownerHash,
+          apiKeyEnc: '',
+          apiSecretEnc: '',
+          apiKeyMasked: '',
+          orderSizeUnit: input.credentialOverride.orderSizeUnit,
+          leverage: input.credentialOverride.leverage,
+          marginMode: input.credentialOverride.marginMode,
+          updatedAt: Date.now(),
+        },
+      }
+    : getDecryptedCredentials(input.ownerHash);
   if (!creds) {
     return {
       ok: false,
@@ -1290,11 +1378,51 @@ export async function executeBingxOrder(
       ? (closeRes.data as { order?: Record<string, unknown> }).order
       : closeRes.data) as Record<string, unknown> | undefined;
     const orderId = String(orderObj?.orderIdStr ?? orderObj?.orderId ?? orderObj?.orderID ?? '');
+    let fillPx = parseFiniteNum(orderObj?.avgPrice ?? orderObj?.price);
+    let fillQty = parseFiniteNum(orderObj?.executedQty ?? orderObj?.quantity);
+    let rawProfit = orderObj?.profit !== undefined ? Number(orderObj.profit) : NaN;
+    let rawFee = Math.abs(parseFiniteNum(orderObj?.commission));
+    if (fillPx <= 0 && orderId && orderType === 'market') {
+      const ordLookup = await callBingxPrivate<Record<string, unknown>>(
+        'GET',
+        '/openApi/swap/v2/trade/order',
+        apiKey,
+        apiSecret,
+        { symbol: resolved.symbol, orderId }
+      ).catch(() => null);
+      if (ordLookup?.ok && ordLookup.data && typeof ordLookup.data === 'object') {
+        const looked = ('order' in ordLookup.data
+          ? (ordLookup.data as { order?: Record<string, unknown> }).order
+          : ordLookup.data) as Record<string, unknown> | undefined;
+        fillPx = parseFiniteNum(looked?.avgPrice ?? looked?.price) || fillPx;
+        fillQty = parseFiniteNum(looked?.executedQty) || fillQty;
+        if (!Number.isFinite(rawProfit) && looked?.profit !== undefined) rawProfit = Number(looked.profit);
+        if (rawFee <= 0) rawFee = Math.abs(parseFiniteNum(looked?.commission));
+      }
+    }
+    const executedPrice = fillPx > 0 ? fillPx : targetPrice;
+    const filledQty = fillQty > 0 ? fillQty : Number(closeQty) || matching.absQty;
+    const effLev = matching.leverage || safeLeverage;
+    const notionalUsd = filledQty > 0 && executedPrice > 0 ? filledQty * executedPrice : undefined;
+    const marginUsd = notionalUsd && effLev > 0 ? notionalUsd / effLev : matching.marginUsd || undefined;
+    const realizedPnlUsd = Number.isFinite(rawProfit)
+      ? rawProfit
+      : matching.entryPrice > 0 && executedPrice > 0 && filledQty > 0
+        ? (matching.side === 'long' ? executedPrice - matching.entryPrice : matching.entryPrice - executedPrice) * filledQty
+        : undefined;
 
     return {
       ok: true,
       status: 200,
       orderId,
+      executedPrice: executedPrice > 0 ? executedPrice : undefined,
+      filledQty: filledQty > 0 ? filledQty : undefined,
+      notionalUsd,
+      marginUsd,
+      leverage: effLev,
+      realizedPnlUsd,
+      feeUsd: rawFee > 0 ? rawFee : undefined,
+      priceSource: fillPx > 0 ? 'exchange_fill' : 'estimated',
       summaryFa: `پوزیشن ${matching.side === 'long' ? 'Long' : 'Short'} روی ${resolved.symbol} در فیوچرز BingX بسته شد (${closeQty} ${resolved.base}${orderId ? ` · #${orderId}` : ''})`,
     };
   }
@@ -1322,6 +1450,7 @@ export async function executeBingxOrder(
   const incomingDir: 'long' | 'short' = input.action === 'buy' ? 'long' : 'short';
   const oppositeDir: 'long' | 'short' = incomingDir === 'long' ? 'short' : 'long';
   let reversedOppositeNote = '';
+  let reversedClose: BingxOrderExecutionResult['reversedClose'];
 
   // Close opposite open position first so strategy reversals flip cleanly in Hedge Mode
   const oppositePos = symbolPositions.find((p) => p.side === oppositeDir);
@@ -1338,6 +1467,28 @@ export async function executeBingxOrder(
     }).catch(() => null);
     if (oppCloseRes?.ok) {
       reversedOppositeNote = ` (پوزیشن ${oppositeDir === 'long' ? 'Long' : 'Short'} قبلی بسته شد)`;
+      const oppOrderObj = (oppCloseRes.data && typeof oppCloseRes.data === 'object' && 'order' in oppCloseRes.data
+        ? (oppCloseRes.data as { order?: Record<string, unknown> }).order
+        : oppCloseRes.data) as Record<string, unknown> | undefined;
+      const oppFillPx = parseFiniteNum(oppOrderObj?.avgPrice ?? oppOrderObj?.price);
+      const oppExecQty = parseFiniteNum(oppOrderObj?.executedQty) || oppositePos.absQty;
+      const oppProfit = oppOrderObj?.profit !== undefined ? Number(oppOrderObj.profit) : NaN;
+      const oppFee = Math.abs(parseFiniteNum(oppOrderObj?.commission));
+      const resolvedOppExit = oppFillPx > 0 ? oppFillPx : targetPrice;
+      reversedClose = {
+        direction: oppositeDir,
+        entryPrice: oppositePos.entryPrice > 0 ? oppositePos.entryPrice : undefined,
+        exitPrice: resolvedOppExit > 0 ? resolvedOppExit : undefined,
+        quantity: oppExecQty > 0 ? oppExecQty : undefined,
+        leverage: oppositePos.leverage || safeLeverage,
+        realizedPnlUsd: Number.isFinite(oppProfit)
+          ? oppProfit
+          : oppositePos.entryPrice > 0 && resolvedOppExit > 0 && oppExecQty > 0
+            ? (oppositeDir === 'long' ? resolvedOppExit - oppositePos.entryPrice : oppositePos.entryPrice - resolvedOppExit) * oppExecQty
+            : undefined,
+        feeUsd: oppFee > 0 ? oppFee : undefined,
+        priceSource: oppFillPx > 0 ? 'exchange_fill' : 'estimated',
+      };
     }
   }
 
@@ -1385,12 +1536,44 @@ export async function executeBingxOrder(
     ? (openRes.data as { order?: Record<string, unknown> }).order
     : openRes.data) as Record<string, unknown> | undefined;
   const orderId = String(orderObj?.orderIdStr ?? orderObj?.orderId ?? orderObj?.orderID ?? '');
+  let openFillPx = parseFiniteNum(orderObj?.avgPrice ?? orderObj?.price);
+  let openFillQty = parseFiniteNum(orderObj?.executedQty ?? orderObj?.quantity);
+  let openFee = Math.abs(parseFiniteNum(orderObj?.commission));
+  if (openFillPx <= 0 && orderId && orderType === 'market') {
+    const ordLookup = await callBingxPrivate<Record<string, unknown>>(
+      'GET',
+      '/openApi/swap/v2/trade/order',
+      apiKey,
+      apiSecret,
+      { symbol: resolved.symbol, orderId }
+    ).catch(() => null);
+    if (ordLookup?.ok && ordLookup.data && typeof ordLookup.data === 'object') {
+      const looked = ('order' in ordLookup.data
+        ? (ordLookup.data as { order?: Record<string, unknown> }).order
+        : ordLookup.data) as Record<string, unknown> | undefined;
+      openFillPx = parseFiniteNum(looked?.avgPrice ?? looked?.price) || openFillPx;
+      openFillQty = parseFiniteNum(looked?.executedQty) || openFillQty;
+      if (openFee <= 0) openFee = Math.abs(parseFiniteNum(looked?.commission));
+    }
+  }
+  const executedPrice = openFillPx > 0 ? openFillPx : orderType === 'limit' ? Number(formattedPrice) || targetPrice : targetPrice;
+  const filledQty = openFillQty > 0 ? openFillQty : numericQty;
+  const notionalUsd = filledQty > 0 && executedPrice > 0 ? filledQty * executedPrice : undefined;
+  const marginUsd = notionalUsd && safeLeverage > 0 ? notionalUsd / safeLeverage : undefined;
   const dirLabel = incomingDir === 'long' ? 'Long (خرید)' : 'Short (فروش)';
 
   return {
     ok: true,
     status: 200,
     orderId,
+    executedPrice: executedPrice > 0 ? executedPrice : undefined,
+    filledQty: filledQty > 0 ? filledQty : undefined,
+    notionalUsd,
+    marginUsd,
+    leverage: safeLeverage,
+    feeUsd: openFee > 0 ? openFee : undefined,
+    priceSource: openFillPx > 0 ? 'exchange_fill' : 'estimated',
+    reversedClose,
     summaryFa: `سفارش ${dirLabel} ${orderType === 'limit' ? 'Limit' : 'Market'} روی ${resolved.symbol} در فیوچرز BingX ثبت شد (${formattedQty} ${resolved.base} · اهرم ${safeLeverage}x${orderId ? ` · #${orderId}` : ''})${reversedOppositeNote}`,
   };
 }

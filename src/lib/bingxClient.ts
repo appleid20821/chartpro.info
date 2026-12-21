@@ -31,6 +31,14 @@ export interface BingxManualOrderResult {
   alreadyClosed?: boolean;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
 }
 
 export interface BingxLivePositionSnapshot {

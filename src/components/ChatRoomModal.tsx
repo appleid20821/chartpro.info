@@ -25,8 +25,10 @@ import {
   Send,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
   Smile,
   Trash2,
+  Unlock,
   UserCheck,
   UserPlus,
   Users,
@@ -44,6 +46,7 @@ import {
   apiChatAdminKick,
   apiChatAdminMarkSupportRead,
   apiChatAdminSetTier,
+  apiChatAdminSetUserFeatures,
   apiChatAdminUnkick,
   apiChatBootstrap,
   apiChatDeleteMessage,
@@ -57,6 +60,11 @@ import {
   type ChatWsController,
 } from '../lib/chatApi';
 import { GuestSupportChatView } from './GuestSupportChatView';
+import type {
+  SiteFeatureId,
+  UserFeatureOverrideInput,
+  UserFeatureOverridesMap,
+} from '../types/access';
 import type {
   ChatBootstrapPayload,
   ChatDirectoryUser,
@@ -219,6 +227,11 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   const [tierDraftDays, setTierDraftDays] = useState<Record<string, number>>({});
   const [busyUserEmail, setBusyUserEmail] = useState<string | null>(null);
 
+  // Admin: Per-user feature overrides dialog
+  const [featureDialogUser, setFeatureDialogUser] = useState<ChatDirectoryUser | null>(null);
+  const [featureDraft, setFeatureDraft] = useState<UserFeatureOverridesMap>({});
+  const [featureSaving, setFeatureSaving] = useState(false);
+
   // Admin: History tab
   const [historyItems, setHistoryItems] = useState<ChatHistoryEntry[]>([]);
   const [historyTotal, setHistoryTotal] = useState(0);
@@ -236,14 +249,30 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   const [confirmDeleteRoomId, setConfirmDeleteRoomId] = useState<string | null>(null);
   const [deletingRoomId, setDeletingRoomId] = useState<string | null>(null);
 
+  const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
+
   const wsRef = useRef<ChatWsController | null>(null);
   const activeChannelRef = useRef<string>(activeChannelId);
+  const wsTicketRef = useRef<string | null>(null);
+  const stealthModeRef = useRef<boolean>(stealthMode);
+  const meEmailRef = useRef<string>('');
+  const onAccessUpdatedRef = useRef(onAccessUpdated);
+  const loadBootstrapRef = useRef<(preserveChannel?: boolean) => Promise<void>>(async () => {});
+  const loadChannelMessagesRef = useRef<(channelId: string) => Promise<void>>(async () => {});
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     activeChannelRef.current = activeChannelId;
   }, [activeChannelId]);
+
+  useEffect(() => {
+    stealthModeRef.current = stealthMode;
+  }, [stealthMode]);
+
+  useEffect(() => {
+    onAccessUpdatedRef.current = onAccessUpdated;
+  }, [onAccessUpdated]);
 
   useEffect(() => {
     if (isOpen) {
@@ -257,6 +286,10 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   const isAuthenticated = Boolean(me?.authenticated);
   const isAdmin = Boolean(me?.isAdmin);
   const isVipOrAdmin = Boolean(isAdmin || me?.role === 'vip');
+
+  useEffect(() => {
+    meEmailRef.current = (me?.email || '').toLowerCase();
+  }, [me?.email]);
 
   // Tick every second when user has an active timed kick
   const isCurrentlyKicked = useMemo(() => {
@@ -296,6 +329,9 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
       setErrorBanner(null);
       try {
         const data = await apiChatBootstrap(walletAddress);
+        if (data.wsTicket) {
+          wsTicketRef.current = data.wsTicket;
+        }
         setBootstrap(data);
         setOnlineUsers(data.onlineUsers);
         setMyModeration(data.me.moderation);
@@ -315,6 +351,12 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
               ? current
               : data.rooms[0]?.id || 'public-general';
           setActiveChannelId(nextChannel);
+          setUnreadByChannel((prev) => {
+            if (!prev[nextChannel]) return prev;
+            const copy = { ...prev };
+            delete copy[nextChannel];
+            return copy;
+          });
           await loadChannelMessages(nextChannel);
         }
       } catch (err) {
@@ -325,6 +367,49 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     },
     [walletAddress, loadChannelMessages]
   );
+
+  useEffect(() => {
+    loadBootstrapRef.current = loadBootstrap;
+  }, [loadBootstrap]);
+
+  useEffect(() => {
+    loadChannelMessagesRef.current = loadChannelMessages;
+  }, [loadChannelMessages]);
+
+  const silentSyncActiveChannel = useCallback(async () => {
+    const channelId = activeChannelRef.current;
+    if (!channelId) return;
+    try {
+      const res = await apiChatGetMessages(channelId, walletAddress);
+      setMessagesByChannel((prev) => {
+        const current = prev[channelId] || [];
+        if (
+          current.length === res.messages.length &&
+          current[current.length - 1]?.id === res.messages[res.messages.length - 1]?.id &&
+          current[0]?.id === res.messages[0]?.id
+        ) {
+          return prev;
+        }
+        return { ...prev, [channelId]: res.messages };
+      });
+    } catch {
+      // ignore transient background poll errors
+    }
+  }, [walletAddress]);
+
+  const silentSyncBootstrap = useCallback(async () => {
+    try {
+      const fresh = await apiChatBootstrap(walletAddress);
+      if (fresh.wsTicket) {
+        wsTicketRef.current = fresh.wsTicket;
+      }
+      setBootstrap(fresh);
+      setOnlineUsers(fresh.onlineUsers);
+      setMyModeration(fresh.me.moderation);
+    } catch {
+      // ignore transient background poll errors
+    }
+  }, [walletAddress]);
 
   const loadAdminHistory = useCallback(
     async (q: string, type: string) => {
@@ -353,30 +438,49 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     void loadBootstrap(true);
   }, [isOpen, loadBootstrap]);
 
-  // Connect WebSocket once authenticated
+  // Connect WebSocket once authenticated (stable deps — never tears down on parent ticker re-renders!)
   useEffect(() => {
     if (!isOpen || !isAuthenticated) return;
     wsRef.current?.close();
     const ctrl = connectChatWebSocket({
       walletAddress,
-      initialStealth: isAdmin ? stealthMode : false,
+      initialWsTicket: wsTicketRef.current,
+      initialStealth: isAdmin ? stealthModeRef.current : false,
       onConnectionChange: (connected) => setWsConnected(connected),
       onReady: (info) => {
         setOnlineUsers(info.onlineUsers);
         if (isAdmin) setStealthMode(info.stealth);
+        // Catch up on any messages sent while connecting/reconnecting
+        void silentSyncActiveChannel();
+        void silentSyncBootstrap();
       },
       onPresence: (users) => setOnlineUsers(users),
       onStealthUpdated: (s) => setStealthMode(s),
       onMessage: (msg) => {
+        let wasNew = false;
         setMessagesByChannel((prev) => {
           const existing = prev[msg.channelId] || [];
           if (existing.some((m) => m.id === msg.id)) return prev;
+          wasNew = true;
           return { ...prev, [msg.channelId]: [...existing, msg] };
         });
-        // If message is in a DM not yet in sidebar list, refresh bootstrap silently
+
+        const isFromMe = msg.senderEmail.toLowerCase() === meEmailRef.current;
+        if (!isFromMe && msg.channelId !== activeChannelRef.current) {
+          setUnreadByChannel((prev) => ({
+            ...prev,
+            [msg.channelId]: (prev[msg.channelId] || 0) + 1,
+          }));
+        }
+
+        // Update DM sidebar preview or refresh bootstrap when a brand-new DM arrives
         if (msg.channelType === 'dm') {
+          let needsBootstrapRefresh = false;
           setBootstrap((prev) => {
-            if (!prev) return prev;
+            if (!prev) {
+              needsBootstrapRefresh = true;
+              return prev;
+            }
             const inMine = prev.dms.some((d) => d.id === msg.channelId);
             const inObs = prev.adminObservedDms.some((d) => d.id === msg.channelId);
             const preview =
@@ -395,7 +499,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                           ...d,
                           lastMessagePreview: preview,
                           lastMessageAtMs: msg.createdAtMs,
-                          messageCount: d.messageCount + 1,
+                          messageCount: wasNew ? d.messageCount + 1 : d.messageCount,
                         }
                       : d
                   )
@@ -412,18 +516,19 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                           ...d,
                           lastMessagePreview: preview,
                           lastMessageAtMs: msg.createdAtMs,
-                          messageCount: d.messageCount + 1,
+                          messageCount: wasNew ? d.messageCount + 1 : d.messageCount,
                         }
                       : d
                   )
                   .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs),
               };
             }
-            void apiChatBootstrap(walletAddress)
-              .then((fresh) => setBootstrap(fresh))
-              .catch(() => {});
+            needsBootstrapRefresh = true;
             return prev;
           });
+          if (needsBootstrapRefresh) {
+            void silentSyncBootstrap();
+          }
         }
       },
       onMessageDeleted: (messageId, channelId) => {
@@ -444,7 +549,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
           if (activeChannelRef.current === deletedRoomId && rooms.length > 0) {
             const fallbackId = rooms[0].id;
             setActiveChannelId(fallbackId);
-            void loadChannelMessages(fallbackId);
+            void loadChannelMessagesRef.current(fallbackId);
           }
         }
       },
@@ -465,12 +570,17 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         setMyModeration(mod);
         setErrorBanner(null);
         setNoticeBanner('دسترسی چت شما توسط مدیر بازگشایی شد.');
-        void loadChannelMessages(activeChannelRef.current);
+        void loadChannelMessagesRef.current(activeChannelRef.current);
       },
       onRoleUpdated: () => {
         setNoticeBanner('سطح دسترسی شما در چت به‌روزرسانی شد.');
-        void loadBootstrap(true);
-        onAccessUpdated?.();
+        void loadBootstrapRef.current(true);
+        onAccessUpdatedRef.current?.();
+      },
+      onFeaturesUpdated: () => {
+        setNoticeBanner('دسترسی امکانات سایت شما توسط مدیر به‌روزرسانی شد.');
+        void loadBootstrapRef.current(true);
+        onAccessUpdatedRef.current?.();
       },
       onModerationUpdated: (mod) => {
         setBootstrap((prev) => {
@@ -507,7 +617,39 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
       ctrl.close();
       wsRef.current = null;
     };
-  }, [isOpen, isAuthenticated, isAdmin, walletAddress, loadBootstrap, loadChannelMessages, onAccessUpdated]);
+  }, [isOpen, isAuthenticated, isAdmin, walletAddress, silentSyncActiveChannel, silentSyncBootstrap]);
+
+  // Resilient HTTP fallback & background catch-up sync so messages always arrive even if WS is blocked/flaky
+  useEffect(() => {
+    if (!isOpen || !isAuthenticated) return;
+    const msgIntervalMs = wsConnected ? 12_000 : 3_000;
+    const metaIntervalMs = wsConnected ? 20_000 : 6_000;
+
+    const msgTimer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void silentSyncActiveChannel();
+    }, msgIntervalMs);
+
+    const metaTimer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void silentSyncBootstrap();
+    }, metaIntervalMs);
+
+    const handleFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      void silentSyncActiveChannel();
+      void silentSyncBootstrap();
+    };
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+    return () => {
+      clearInterval(msgTimer);
+      clearInterval(metaTimer);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    };
+  }, [isOpen, isAuthenticated, wsConnected, silentSyncActiveChannel, silentSyncBootstrap]);
 
   // Auto-scroll to newest message
   const activeMessages = messagesByChannel[activeChannelId] || [];
@@ -535,6 +677,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         isSilentObservation: false,
         isDm: false,
         isSupport: false,
+        dmPeerUser: null as ChatDirectoryUser | null,
       };
     }
     const room = bootstrap.rooms.find((r) => r.id === activeChannelId);
@@ -543,22 +686,24 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         title: room.name,
         subtitle: room.description,
         isPermanent: room.permanent,
-        canUploadAdminFile: isAdmin && room.access === 'admin',
+        canUploadAdminFile: isAdmin,
         isSilentObservation: false,
         isDm: false,
         isSupport: false,
+        dmPeerUser: null as ChatDirectoryUser | null,
       };
     }
     const supportThread = (bootstrap.supportThreads || []).find((s) => s.id === activeChannelId);
     if (supportThread) {
       return {
         title: `پشتیبانی مهمان: ${supportThread.guestName}`,
-        subtitle: `گفت‌وگوی مستقیم با کاربر بدون ورود (#${supportThread.guestId.slice(-6)}) — پاسخ شما به صورت زنده برای کاربر نمایش داده می‌شود`,
+        subtitle: `گفت‌وگوی مستقیم با کاربر بدون ورود (#${supportThread.guestId.slice(-6)}) — امکان ارسال پیام و فایل برای کاربر`,
         isPermanent: false,
-        canUploadAdminFile: false,
+        canUploadAdminFile: isAdmin,
         isSilentObservation: false,
         isDm: false,
         isSupport: true,
+        dmPeerUser: null as ChatDirectoryUser | null,
       };
     }
     const myDm = bootstrap.dms.find((d) => d.id === activeChannelId);
@@ -566,16 +711,26 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
       const other = myDm.participants.find(
         (p) => p.email.toLowerCase() !== (me?.email || '').toLowerCase()
       );
+      const otherIsAdmin = other?.role === 'admin';
+      const dmPeerUser =
+        isAdmin && other && !otherIsAdmin
+          ? bootstrap.directory.find(
+              (u) => u.email.toLowerCase() === other.email.toLowerCase()
+            ) || null
+          : null;
       return {
         title: other ? `پیام خصوصی با ${other.displayName}` : 'پیام خصوصی',
         subtitle: myDm.isAdminToAdmin
           ? 'چت خصوصی مدیران — دائمی (بدون انقضا) با قابلیت ارسال و ذخیره فایل روی سرور'
-          : 'صندوق پیام خصوصی VIP ↔ مدیر (نگهداری ۷ روزه)',
+          : isAdmin
+          ? 'گفت‌وگوی خصوصی با کاربر · امکان ارسال پیام، فایل و مدیریت امکانات کاربر (نگهداری ۷ روزه)'
+          : 'گفت‌وگوی خصوصی با مدیر سایت · امکان ارسال پیام و فایل به مدیر (نگهداری ۷ روزه)',
         isPermanent: myDm.isAdminToAdmin,
-        canUploadAdminFile: isAdmin && myDm.isAdminToAdmin,
+        canUploadAdminFile: isAdmin || otherIsAdmin,
         isSilentObservation: false,
         isDm: true,
         isSupport: false,
+        dmPeerUser,
       };
     }
     const obsDm = bootstrap.adminObservedDms.find((d) => d.id === activeChannelId);
@@ -591,6 +746,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         isSilentObservation: true,
         isDm: true,
         isSupport: false,
+        dmPeerUser: null as ChatDirectoryUser | null,
       };
     }
     return {
@@ -601,6 +757,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
       isSilentObservation: false,
       isDm: false,
       isSupport: false,
+      dmPeerUser: null as ChatDirectoryUser | null,
     };
   }, [bootstrap, activeChannelId, isAdmin, me?.email]);
 
@@ -612,6 +769,12 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   const handleSelectChannel = async (channelId: string) => {
     setActiveSection('chat');
     setActiveChannelId(channelId);
+    setUnreadByChannel((prev) => {
+      if (!prev[channelId]) return prev;
+      const copy = { ...prev };
+      delete copy[channelId];
+      return copy;
+    });
     setErrorBanner(null);
     setEmojiPickerOpen(false);
     setGiftPickerOpen(false);
@@ -734,7 +897,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
   const handleUploadAdminFile = async (file: File | null) => {
     if (!file || !activeChannelMeta.canUploadAdminFile || uploadingFile) return;
     if (file.size > MAX_CLIENT_FILE_BYTES) {
-      setErrorBanner('حداکثر حجم مجاز برای فایل مدیران ۱۰ مگابایت است.');
+      setErrorBanner('حداکثر حجم مجاز برای ارسال فایل ۱۰ مگابایت است.');
       return;
     }
     setUploadingFile(true);
@@ -757,23 +920,33 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
         walletAddress
       );
       setDraftText('');
-      setNoticeBanner(`فایل «${res.file.originalName}» به صورت دائمی روی سرور ذخیره و ارسال شد.`);
+      setNoticeBanner(
+        activeChannelMeta.isPermanent
+          ? `فایل «${res.file.originalName}» به صورت دائمی روی سرور ذخیره و ارسال شد.`
+          : `فایل «${res.file.originalName}» با موفقیت ارسال شد.`
+      );
       setMessagesByChannel((prev) => {
         const list = prev[activeChannelId] || [];
         if (list.some((m) => m.id === res.message.id)) return prev;
         return { ...prev, [activeChannelId]: [...list, res.message] };
       });
-      setBootstrap((prev) =>
-        prev
-          ? {
-              ...prev,
-              adminFiles: prev.adminFiles.some((f) => f.fileId === res.file.fileId)
-                ? prev.adminFiles
-                : [res.file, ...prev.adminFiles],
-            }
-          : prev
-      );
+      if (isAdmin) {
+        setBootstrap((prev) =>
+          prev
+            ? {
+                ...prev,
+                adminFiles: prev.adminFiles.some((f) => f.fileId === res.file.fileId)
+                  ? prev.adminFiles
+                  : [res.file, ...prev.adminFiles],
+              }
+            : prev
+        );
+      }
     } catch (err) {
+      if (err instanceof ChatApiError && err.moderation) {
+        setMyModeration(err.moderation);
+        setNowTick(Date.now());
+      }
       setErrorBanner(err instanceof Error ? err.message : 'خطا در آپلود فایل روی سرور');
     } finally {
       setUploadingFile(false);
@@ -945,6 +1118,43 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     }
   };
 
+  const handleOpenUserFeatures = (u: ChatDirectoryUser) => {
+    setFeatureDialogUser(u);
+    setFeatureDraft({ ...(u.featureOverrides || {}) });
+    setErrorBanner(null);
+  };
+
+  const handleSaveUserFeatures = async (
+    overrideMap?: Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>,
+    replaceAll = true
+  ) => {
+    if (!featureDialogUser || featureSaving) return;
+    setFeatureSaving(true);
+    setErrorBanner(null);
+    try {
+      const payloadMap = overrideMap ?? featureDraft;
+      const res = await apiChatAdminSetUserFeatures(
+        {
+          email: featureDialogUser.email,
+          overrides: payloadMap,
+          replaceAll,
+        },
+        walletAddress
+      );
+      setBootstrap((prev) => (prev ? { ...prev, directory: res.directory } : prev));
+      setFeatureDraft({ ...res.featureOverrides });
+      const updatedUser = res.directory.find(
+        (u) => u.email.toLowerCase() === featureDialogUser.email.toLowerCase()
+      );
+      if (updatedUser) setFeatureDialogUser(updatedUser);
+      setNoticeBanner(`امکانات اختصاصی ${featureDialogUser.displayName} ذخیره و بلافاصله اعمال شد.`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'خطا در ذخیره امکانات کاربر');
+    } finally {
+      setFeatureSaving(false);
+    }
+  };
+
   const handleDownloadFile = async (file: ChatFileMeta) => {
     try {
       await apiChatDownloadAdminFile(file.fileId, file.originalName, walletAddress);
@@ -960,8 +1170,8 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
     const q = dmSearch.trim().toLowerCase();
     return bootstrap.directory.filter((u) => {
       if (u.email.toLowerCase() === meLower) return false;
+      // Non-admin users (VIP & Free) can start DMs with Admins; Admins can DM ANYONE (Admin, VIP, Free)
       if (!isAdmin && u.role !== 'admin') return false;
-      if (isAdmin && u.role !== 'admin' && u.role !== 'vip') return false;
       if (!q) return true;
       return (
         u.displayName.toLowerCase().includes(q) ||
@@ -1162,14 +1372,22 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
               </button>
             </div>
           </div>
-        ) : !loading && bootstrap?.chatVipOnly && !isVipOrAdmin ? (
+        ) : !loading &&
+          (bootstrap?.chatAllowed === false ||
+            (bootstrap?.chatAllowed === undefined && bootstrap?.chatVipOnly && !isVipOrAdmin)) ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
             <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mb-4">
               <Crown className="w-8 h-8 text-amber-500" />
             </div>
-            <h3 className="text-lg font-bold mb-2">چت روم در حال حاضر ویژه کاربران VIP است</h3>
+            <h3 className="text-lg font-bold mb-2">
+              {bootstrap?.chatVipOnly && !isVipOrAdmin
+                ? 'چت روم در حال حاضر ویژه کاربران VIP است'
+                : 'دسترسی شما به چت روم محدود شده است'}
+            </h3>
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md leading-relaxed">
-              دسترسی به چت روم توسط مدیر سایت روی حالت VIP تنظیم شده است. با فعال‌سازی اشتراک VIP دسترسی شما بلافاصله باز می‌شود.
+              {bootstrap?.chatVipOnly && !isVipOrAdmin
+                ? 'دسترسی به چت روم توسط مدیر سایت روی حالت VIP تنظیم شده است. با فعال‌سازی اشتراک VIP دسترسی شما بلافاصله باز می‌شود.'
+                : 'دسترسی حساب شما به چت روم توسط مدیر سایت بسته شده است.'}
             </p>
           </div>
         ) : (
@@ -1373,17 +1591,24 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                             )}
                             <span className="truncate">{room.name}</span>
                           </span>
-                          {room.permanent && (
-                            <span
-                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
-                                isActive
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                              }`}
-                            >
-                              دائمی
-                            </span>
-                          )}
+                          <span className="flex items-center gap-1 shrink-0">
+                            {(unreadByChannel[room.id] || 0) > 0 && !isActive && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold font-mono-num">
+                                {unreadByChannel[room.id]}
+                              </span>
+                            )}
+                            {room.permanent && (
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                                  isActive
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                }`}
+                              >
+                                دائمی
+                              </span>
+                            )}
+                          </span>
                         </button>
                         {canDelete && (
                           <button
@@ -1437,7 +1662,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                     <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-xs text-slate-400 dark:text-slate-500 bg-slate-100/70 dark:bg-slate-900/60 select-none">
                       <span className="flex items-center gap-2 truncate">
                         <Lock className="w-3.5 h-3.5 text-amber-500/70 shrink-0" />
-                        <span className="truncate">اتاق‌های VIP و پیام خصوصی</span>
+                        <span className="truncate">اتاق‌های VIP و گیفت‌ها</span>
                       </span>
                       <span className="text-[10px] font-bold text-amber-500">VIP</span>
                     </div>
@@ -1445,13 +1670,13 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                 )}
               </div>
 
-              {/* Private DM Inbox (VIP & Admins) */}
-              {isVipOrAdmin && (
+              {/* Private DM Inbox (All Authenticated Users -> Admins; Admins -> Everyone) */}
+              {isAuthenticated && (
                 <div className="p-3 pt-1 border-t border-slate-200/70 dark:border-slate-800 space-y-1.5">
                   <div className="px-2 pt-1 flex items-center justify-between">
                     <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                       <Mail className="w-3.5 h-3.5" />
-                      صندوق پیام خصوصی
+                      {isAdmin ? 'صندوق پیام خصوصی' : 'پیام و فایل به مدیر'}
                     </span>
                     <button
                       type="button"
@@ -1466,8 +1691,8 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                   {(bootstrap?.dms || []).length === 0 ? (
                     <p className="px-2 py-2 text-[11px] text-slate-400 dark:text-slate-500">
                       {isAdmin
-                        ? 'هنوز پیام خصوصی ندارید. برای شروع دکمه «جدید» را بزنید.'
-                        : 'برای ارسال پیام خصوصی به مدیران سایت، دکمه «جدید» را بزنید.'}
+                        ? 'هنوز پیام خصوصی ندارید. برای شروع با هر کاربر دکمه «جدید» را بزنید.'
+                        : 'برای ارسال پیام خصوصی یا فایل به مدیران سایت، دکمه «جدید» را بزنید.'}
                     </p>
                   ) : (
                     (bootstrap?.dms || []).map((dm) => {
@@ -1490,25 +1715,42 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                             <span className="text-xs font-bold truncate">
                               {other?.displayName || 'کاربر'}
                             </span>
-                            {dm.isAdminToAdmin ? (
-                              <span
-                                className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
-                                  isActive
-                                    ? 'bg-white/20 text-white'
-                                    : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                                }`}
-                              >
-                                دائمی · فایل
-                              </span>
-                            ) : (
-                              <span
-                                className={`text-[9px] font-semibold shrink-0 ${
-                                  isActive ? 'text-indigo-100' : 'text-amber-500'
-                                }`}
-                              >
-                                {other?.role === 'admin' ? 'مدیر' : 'VIP'}
-                              </span>
-                            )}
+                            <span className="flex items-center gap-1 shrink-0">
+                              {(unreadByChannel[dm.id] || 0) > 0 && !isActive && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold font-mono-num">
+                                  {unreadByChannel[dm.id]}
+                                </span>
+                              )}
+                              {dm.isAdminToAdmin ? (
+                                <span
+                                  className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                                    isActive
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                  }`}
+                                >
+                                  دائمی · فایل
+                                </span>
+                              ) : (
+                                <span
+                                  className={`text-[9px] font-semibold shrink-0 ${
+                                    isActive
+                                      ? 'text-indigo-100'
+                                      : other?.role === 'admin'
+                                      ? 'text-rose-500'
+                                      : other?.role === 'vip'
+                                      ? 'text-amber-500'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {other?.role === 'admin'
+                                    ? 'مدیر · فایل'
+                                    : other?.role === 'vip'
+                                    ? 'VIP'
+                                    : 'رایگان'}
+                                </span>
+                              )}
+                            </span>
                           </div>
                           <p
                             className={`text-[10px] truncate mt-0.5 ${
@@ -1614,6 +1856,22 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                       </p>
                     </div>
                     <div className="shrink-0 flex items-center gap-1.5 text-[11px] font-semibold">
+                      {isAdmin && activeChannelMeta.dmPeerUser && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenUserFeatures(activeChannelMeta.dmPeerUser!)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                          title="باز و بسته کردن تک‌تک امکانات سایت برای این کاربر"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          <span>امکانات کاربر</span>
+                          {Object.keys(activeChannelMeta.dmPeerUser.featureOverrides || {}).length > 0 && (
+                            <span className="px-1 py-0.2 rounded bg-white/20 text-[10px] font-mono-num">
+                              {Object.keys(activeChannelMeta.dmPeerUser.featureOverrides || {}).length}
+                            </span>
+                          )}
+                        </button>
+                      )}
                       {activeChannelMeta.isPermanent ? (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
                           <InfinityIcon className="w-3.5 h-3.5" />
@@ -1758,20 +2016,19 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                                           {msg.file.originalName}
                                         </div>
                                         <div className="text-[10px] text-slate-500 font-mono-num">
-                                          {formatBytes(msg.file.sizeBytes)} · ذخیره دائمی روی سرور
+                                          {formatBytes(msg.file.sizeBytes)}
+                                          {msg.expiresAtMs === null ? ' · ذخیره دائمی روی سرور' : ' · فایل ضمیمه'}
                                         </div>
                                       </div>
                                     </div>
-                                    {isAdmin && (
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDownloadFile(msg.file!)}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shrink-0 transition-colors cursor-pointer"
-                                      >
-                                        <Download className="w-3.5 h-3.5" />
-                                        دانلود
-                                      </button>
-                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDownloadFile(msg.file!)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shrink-0 transition-colors cursor-pointer"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      دانلود
+                                    </button>
                                   </div>
                                   {msg.text && !msg.text.startsWith('فایل ارسال شد:') && (
                                     <p className="text-xs leading-relaxed whitespace-pre-wrap break-words">
@@ -1926,8 +2183,10 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                         <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400 px-1">
                           <span>
                             {activeChannelMeta.canUploadAdminFile
-                              ? 'چت دائمی مدیران · امکان ارسال متن، ایموجی، گیفت و ذخیره فایل روی سرور'
-                              : 'فقط متن مجاز است · ارسال لینک: دفعه ۱ اخطار، دفعه ۲ کیک ۱ ساعته، دفعه ۳ کیک دائمی'}
+                              ? isAdmin
+                                ? 'دسترسی مدیر · امکان ارسال متن، ایموجی، گیفت و فایل (حداکثر ۱۰ مگابایت)'
+                                : 'گفت‌وگو با مدیر سایت · امکان ارسال متن و فایل به مدیر (حداکثر ۱۰ مگابایت)'
+                              : 'فقط متن مجاز است (ارسال فایل فقط در پیام خصوصی با مدیر) · ارسال لینک ممنوع'}
                           </span>
                           {!isAdmin && (myModeration?.linkViolations ?? 0) > 0 && (
                             <span className="text-amber-600 dark:text-amber-400 font-bold shrink-0">
@@ -1990,8 +2249,16 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                                 type="button"
                                 disabled={uploadingFile}
                                 onClick={() => fileInputRef.current?.click()}
-                                className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                                title="ارسال فایل دائمی به سرور (مخصوص مدیران — حداکثر ۱۰ مگابایت)"
+                                className={`p-2.5 rounded-xl border transition-colors cursor-pointer shrink-0 disabled:opacity-50 ${
+                                  isAdmin
+                                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20'
+                                    : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/20'
+                                }`}
+                                title={
+                                  isAdmin
+                                    ? 'ارسال فایل (حداکثر ۱۰ مگابایت)'
+                                    : 'ارسال فایل به مدیر سایت (حداکثر ۱۰ مگابایت)'
+                                }
                               >
                                 <Paperclip className="w-4 h-4" />
                               </button>
@@ -2145,15 +2412,28 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                                 خودکار
                               </button>
 
-                              {u.role === 'vip' && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleOpenDmWith(u.email)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600/10 hover:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 text-[11px] font-bold cursor-pointer"
-                                >
-                                  پیام خصوصی
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenUserFeatures(u)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-purple-600/12 hover:bg-purple-600/20 text-purple-700 dark:text-purple-300 border border-purple-500/30 text-[11px] font-bold cursor-pointer"
+                                title="باز و بسته کردن جداگانه امکانات سایت برای این کاربر"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                                <span>امکانات</span>
+                                {Object.keys(u.featureOverrides || {}).length > 0 && (
+                                  <span className="px-1 rounded bg-purple-600 text-white text-[10px] font-mono-num">
+                                    {Object.keys(u.featureOverrides || {}).length}
+                                  </span>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDmWith(u.email)}
+                                className="px-2.5 py-1.5 rounded-lg bg-indigo-600/10 hover:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 text-[11px] font-bold cursor-pointer"
+                              >
+                                پیام خصوصی
+                              </button>
 
                               {kickedActive ? (
                                 <button
@@ -2216,7 +2496,8 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                         <option value="kick">کیک</option>
                         <option value="unkick">رفع کیک</option>
                         <option value="tier_change">تغییر سطح دسترسی</option>
-                        <option value="file_upload">آپلود فایل مدیران</option>
+                        <option value="feature_override">امکانات اختصاصی کاربر</option>
+                        <option value="file_upload">آپلود فایل</option>
                         <option value="message_deleted">حذف پیام</option>
                         <option value="room_created">ساخت اتاق</option>
                         <option value="room_deleted">حذف اتاق</option>
@@ -2266,6 +2547,8 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                                     ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
                                     : h.eventType === 'tier_change'
                                     ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                    : h.eventType === 'feature_override'
+                                    ? 'bg-purple-500/15 text-purple-600 dark:text-purple-400'
                                     : h.eventType === 'file_upload'
                                     ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
                                     : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -2358,7 +2641,7 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
             <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 shadow-2xl space-y-3">
               <div className="flex items-center justify-between">
                 <h4 className="text-sm font-bold">
-                  {isAdmin ? 'شروع پیام خصوصی (مدیران یا کاربران VIP)' : 'شروع پیام خصوصی با مدیر سایت'}
+                  {isAdmin ? 'شروع پیام خصوصی (همه کاربران و مدیران)' : 'شروع پیام خصوصی و ارسال فایل به مدیر سایت'}
                 </h4>
                 <button
                   type="button"
@@ -2398,10 +2681,18 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                         className={`text-[10px] font-bold px-2 py-0.5 rounded shrink-0 ${
                           u.role === 'admin'
                             ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : u.role === 'vip'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                         }`}
                       >
-                        {u.role === 'admin' ? (isAdmin ? 'مدیر · دائمی' : 'مدیر') : 'VIP'}
+                        {u.role === 'admin'
+                          ? isAdmin
+                            ? 'مدیر · دائمی'
+                            : 'مدیر · فایل'
+                          : u.role === 'vip'
+                          ? 'VIP'
+                          : 'رایگان'}
                       </span>
                     </button>
                   ))
@@ -2637,6 +2928,191 @@ export const ChatRoomModal: React.FC<ChatRoomModalProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {/* Sub-Modal: Admin Per-User Feature Access Control */}
+        {featureDialogUser && isAdmin && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/65 p-3 sm:p-4">
+            <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+              <div className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-950/60">
+                <div className="min-w-0">
+                  <h4 className="text-sm font-bold flex items-center gap-1.5 text-purple-700 dark:text-purple-300">
+                    <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                    <span className="truncate">
+                      مدیریت امکانات اختصاصی: {featureDialogUser.displayName}
+                    </span>
+                  </h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num truncate">
+                    {featureDialogUser.email} · نقش فعلی: {roleLabelFa(featureDialogUser.role)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFeatureDialogUser(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Bulk Quick Controls */}
+              <div className="shrink-0 px-4 py-2.5 border-b border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 bg-slate-50/40 dark:bg-slate-900/40">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  تنظیمات اختصاصی این کاربر بر سطح VIP/رایگان اولویت دارد.
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={featureSaving}
+                    onClick={() => {
+                      const next: UserFeatureOverridesMap = {};
+                      for (const item of bootstrap?.featureCatalog || []) {
+                        next[item.id] = 'allow';
+                      }
+                      setFeatureDraft(next);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/12 hover:bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Unlock className="w-3 h-3" />
+                    باز کردن همه
+                  </button>
+                  <button
+                    type="button"
+                    disabled={featureSaving}
+                    onClick={() => {
+                      const next: UserFeatureOverridesMap = {};
+                      for (const item of bootstrap?.featureCatalog || []) {
+                        next[item.id] = 'deny';
+                      }
+                      setFeatureDraft(next);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/12 hover:bg-rose-600/20 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Lock className="w-3 h-3" />
+                    بستن همه
+                  </button>
+                  <button
+                    type="button"
+                    disabled={featureSaving}
+                    onClick={() => setFeatureDraft({})}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                  >
+                    همه پیش‌فرض
+                  </button>
+                </div>
+              </div>
+
+              {/* Feature List */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                {(bootstrap?.featureCatalog || []).map((feat) => {
+                  const currentVal: UserFeatureOverrideInput = featureDraft[feat.id] ?? 'inherit';
+                  const defaultEffectiveOpen =
+                    feat.globalAccess === 'free' || featureDialogUser.role === 'vip';
+                  const effectiveOpen =
+                    currentVal === 'allow'
+                      ? true
+                      : currentVal === 'deny'
+                      ? false
+                      : defaultEffectiveOpen;
+
+                  return (
+                    <div
+                      key={feat.id}
+                      className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {feat.label}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                              feat.globalAccess === 'vip'
+                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            سراسری: {feat.globalAccess === 'vip' ? 'VIP' : 'رایگان'}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                              effectiveOpen
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            نتیجه: {effectiveOpen ? 'باز' : 'بسته'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {feat.description}
+                        </p>
+                      </div>
+
+                      <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 shrink-0">
+                        {(
+                          [
+                            { id: 'allow', label: 'باز', activeCls: 'bg-emerald-600 text-white' },
+                            { id: 'inherit', label: 'پیش‌فرض', activeCls: 'bg-indigo-600 text-white' },
+                            { id: 'deny', label: 'بسته', activeCls: 'bg-rose-600 text-white' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={featureSaving}
+                            onClick={() => {
+                              setFeatureDraft((prev) => {
+                                const next = { ...prev };
+                                if (opt.id === 'inherit') {
+                                  delete next[feat.id];
+                                } else {
+                                  next[feat.id] = opt.id;
+                                }
+                                return next;
+                              });
+                            }}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                              currentVal === opt.id
+                                ? opt.activeCls
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Footer Save Actions */}
+              <div className="shrink-0 px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  تغییرات اختصاصی انتخاب‌شده: {Object.keys(featureDraft).length} مورد
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFeatureDialogUser(null)}
+                    className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 cursor-pointer"
+                  >
+                    بستن
+                  </button>
+                  <button
+                    type="button"
+                    disabled={featureSaving}
+                    onClick={() => void handleSaveUserFeatures(featureDraft, true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {featureSaving ? 'در حال ذخیره...' : 'ذخیره و اعمال آنی'}
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </div>

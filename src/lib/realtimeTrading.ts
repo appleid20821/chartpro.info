@@ -16,6 +16,9 @@ export type TradeOrderType = 'market' | 'limit';
 export type PositionSide = 'long' | 'short';
 export type ExecutionMode = 'lbank_live' | 'mexc_live' | 'tabdeal_live' | 'bingx_live' | 'hyperliquid_live' | 'webhook_live' | 'paper';
 
+export type TradeHistorySource = 'server_alert' | 'manual' | 'exchange_sync';
+export type TradePriceSource = 'exchange_fill' | 'exchange_position' | 'estimated';
+
 export interface LivePosition {
   id: string;
   pairId: string;
@@ -28,12 +31,15 @@ export interface LivePosition {
   leverage: number;
   marginMode: TradeMarginMode;
   entryPrice: number;
+  siteEntryPrice?: number; // Site/chart price at the moment the order was requested
   quantity: number; // base asset quantity (e.g. ETH)
   notionalUsd: number; // quantity * entryPrice
   marginUsd: number; // notionalUsd / leverage (for spot, equals notionalUsd)
   liquidationPrice: number | null; // null for spot
   openedAt: number;
   exchangeOrderId?: string;
+  apiProfileId?: string;
+  apiProfileName?: string;
 }
 
 export interface LiveOpenOrder {
@@ -68,17 +74,89 @@ export interface ClosedTradeRecord {
   entryPrice: number;
   exitPrice: number;
   quantity: number;
+  marginUsd?: number;
   realizedPnlUsd: number;
   realizedRoiPct: number;
   openedAt: number;
   closedAt: number;
-  closeReason: 'manual' | 'liquidation' | 'reverse';
+  closeReason: 'manual' | 'liquidation' | 'reverse' | 'alert_exit' | 'exchange_sync';
+  // Source & Alert attribution
+  source?: TradeHistorySource;
+  alertId?: string;
+  alertName?: string;
+  apiProfileId?: string;
+  apiProfileName?: string;
+  exitReason?: string;
+  orderId?: string;
+  // Site (Alert / Signal) vs Exchange (Actual Executed Trade) comparison
+  siteEntryPrice?: number;
+  siteExitPrice?: number;
+  sitePnlUsd?: number;
+  siteRoiPct?: number;
+  exchangeEntryPrice?: number;
+  exchangeExitPrice?: number;
+  exchangePnlUsd?: number;
+  exchangeRoiPct?: number;
+  entryDiffUsd?: number;
+  entryDiffPct?: number;
+  exitDiffUsd?: number;
+  exitDiffPct?: number;
+  pnlDiffUsd?: number;
+  roiDiffPct?: number;
+  feeUsd?: number;
+  priceSource?: TradePriceSource;
 }
 
 export interface TradingBookState {
   positions: LivePosition[];
   openOrders: LiveOpenOrder[];
   history: ClosedTradeRecord[];
+}
+
+export function mergeTradeHistoryRecords(
+  localHistory: ClosedTradeRecord[],
+  serverHistory: ClosedTradeRecord[],
+  maxItems = 150
+): ClosedTradeRecord[] {
+  const byId = new Map<string, ClosedTradeRecord>();
+  const score = (r: ClosedTradeRecord): number => {
+    let s = 0;
+    if (r.source === 'server_alert') s += 4;
+    if (typeof r.siteEntryPrice === 'number' && typeof r.exchangeEntryPrice === 'number') s += 3;
+    if (r.priceSource === 'exchange_fill') s += 2;
+    if (r.alertName) s += 1;
+    if (r.apiProfileName) s += 1;
+    return s;
+  };
+  for (const rec of [...serverHistory, ...localHistory]) {
+    if (!rec || !rec.id) continue;
+    const prev = byId.get(rec.id);
+    if (!prev || score(rec) > score(prev)) {
+      byId.set(rec.id, rec);
+    }
+  }
+  const all = Array.from(byId.values()).sort((a, b) => (b.closedAt || 0) - (a.closedAt || 0));
+  // Deduplicate generic exchange_sync records when a richer server_alert or manual record exists for the same trade within ±25s
+  const deduped: ClosedTradeRecord[] = [];
+  for (const item of all) {
+    if (item.source === 'exchange_sync') {
+      const symA = item.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const hasRicherTwin = deduped.some((existing) => {
+        if (existing.source === 'exchange_sync') return false;
+        const symB = existing.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return (
+          existing.exchange === item.exchange &&
+          existing.side === item.side &&
+          symA === symB &&
+          Math.abs((existing.closedAt || 0) - (item.closedAt || 0)) <= 25_000
+        );
+      });
+      if (hasRicherTwin) continue;
+    }
+    deduped.push(item);
+    if (deduped.length >= maxItems) break;
+  }
+  return deduped;
 }
 
 export const TRADING_EXCHANGE_META: Array<{

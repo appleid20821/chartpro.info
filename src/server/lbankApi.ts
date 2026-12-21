@@ -80,6 +80,14 @@ export interface LBankOrderExecutionInput {
   leverageOverride?: number;
   marginModeOverride?: LBankMarginMode;
   orderSizeUnitOverride?: LBankOrderSizeUnit;
+  credentialOverride?: {
+    apiKey: string;
+    apiSecret: string;
+    marketMode: LBankMarketMode;
+    orderSizeUnit: LBankOrderSizeUnit;
+    leverage: number;
+    marginMode: LBankMarginMode;
+  };
 }
 
 export interface LBankOrderExecutionResult {
@@ -88,6 +96,24 @@ export interface LBankOrderExecutionResult {
   orderId?: string;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 interface FuturesInstrumentSpec {
@@ -269,6 +295,57 @@ function getDecryptedCredentials(ownerHash: string): {
   const apiSecret = decryptSecret(record.apiSecretEnc, activeEncKey);
   if (!apiKey || !apiSecret) return null;
   return { apiKey, apiSecret, record };
+}
+
+export function getDecryptedLBankLegacyRecord(ownerHash: string): {
+  apiKey: string;
+  apiSecret: string;
+  marketMode: LBankMarketMode;
+  orderSizeUnit: LBankOrderSizeUnit;
+  leverage: number;
+  marginMode: LBankMarginMode;
+  updatedAt: number;
+} | null {
+  const c = getDecryptedCredentials(ownerHash);
+  if (!c) return null;
+  return {
+    apiKey: c.apiKey,
+    apiSecret: c.apiSecret,
+    marketMode: c.record.marketMode,
+    orderSizeUnit: c.record.orderSizeUnit,
+    leverage: c.record.leverage,
+    marginMode: c.record.marginMode,
+    updatedAt: c.record.updatedAt,
+  };
+}
+
+export function setLBankActiveCredentialsFromProfile(
+  ownerHash: string,
+  params: {
+    apiKey: string;
+    apiSecret: string;
+    marketMode: LBankMarketMode;
+    orderSizeUnit: LBankOrderSizeUnit;
+    leverage: number;
+    marginMode: LBankMarginMode;
+  }
+): void {
+  if (!ownerHash || !activeEncKey) return;
+  const idx = cachedRecords.findIndex((r) => r.ownerHash === ownerHash);
+  const next: LBankCredentialRecord = {
+    ownerHash,
+    apiKeyEnc: encryptSecret(params.apiKey, activeEncKey),
+    apiSecretEnc: encryptSecret(params.apiSecret, activeEncKey),
+    apiKeyMasked: maskApiKey(params.apiKey),
+    marketMode: params.marketMode === 'futures' ? 'futures' : 'spot',
+    orderSizeUnit: params.orderSizeUnit === 'base' ? 'base' : 'usdt',
+    leverage: Math.max(1, Math.min(125, Math.round(params.leverage || 10))),
+    marginMode: params.marginMode === 'cross' ? 'cross' : 'isolated',
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) cachedRecords[idx] = next;
+  else cachedRecords.push(next);
+  persistStoreToDisk();
 }
 
 /**
@@ -841,7 +918,23 @@ export async function executeLBankOrder(input: LBankOrderExecutionInput): Promis
     };
   }
 
-  const creds = getDecryptedCredentials(input.ownerHash);
+  const creds = input.credentialOverride
+    ? {
+        apiKey: input.credentialOverride.apiKey,
+        apiSecret: input.credentialOverride.apiSecret,
+        record: {
+          ownerHash: input.ownerHash,
+          apiKeyEnc: '',
+          apiSecretEnc: '',
+          apiKeyMasked: '',
+          marketMode: input.credentialOverride.marketMode,
+          orderSizeUnit: input.credentialOverride.orderSizeUnit,
+          leverage: input.credentialOverride.leverage,
+          marginMode: input.credentialOverride.marginMode,
+          updatedAt: Date.now(),
+        },
+      }
+    : getDecryptedCredentials(input.ownerHash);
   if (!creds) {
     return {
       ok: false,
@@ -966,11 +1059,28 @@ export async function executeLBankOrder(input: LBankOrderExecutionInput): Promis
       };
     }
 
-    const data = (res.data || {}) as { order_id?: string };
+    const data = (res.data || {}) as { order_id?: string; avg_price?: string | number; price?: string | number; deal_amount?: string | number };
+    const fillPx = Number(data.avg_price ?? data.price ?? 0);
+    const executedPrice = Number.isFinite(fillPx) && fillPx > 0 ? fillPx : targetPrice > 0 ? targetPrice : input.price;
+    const dealQty = Number(data.deal_amount ?? 0);
+    const filledQty =
+      Number.isFinite(dealQty) && dealQty > 0
+        ? dealQty
+        : orderSizeUnit === 'base'
+          ? rawOrderSize
+          : executedPrice > 0
+            ? rawOrderSize / executedPrice
+            : undefined;
     return {
       ok: true,
       status: res.httpStatus,
       orderId: data.order_id,
+      executedPrice: executedPrice > 0 ? executedPrice : undefined,
+      filledQty: filledQty && filledQty > 0 ? filledQty : undefined,
+      notionalUsd: filledQty && executedPrice > 0 ? filledQty * executedPrice : undefined,
+      marginUsd: filledQty && executedPrice > 0 ? filledQty * executedPrice : undefined,
+      leverage: 1,
+      priceSource: Number.isFinite(fillPx) && fillPx > 0 ? 'exchange_fill' : 'estimated',
       summaryFa: `سفارش LBank Spot ثبت شد (${resolved.spotSymbol} · ${params.type}${data.order_id ? ` · ID: ${data.order_id}` : ''})`,
     };
   }
@@ -1032,14 +1142,24 @@ export async function executeLBankOrder(input: LBankOrderExecutionInput): Promis
     };
   }
 
-  const data = (res.data || {}) as { orderId?: string; order_id?: string };
+  const data = (res.data || {}) as { orderId?: string; order_id?: string; avgPrice?: string | number; price?: string | number };
   const orderId = data.orderId || data.order_id;
+  const rawFill = Number(data.avgPrice ?? data.price ?? 0);
+  const executedPrice = Number.isFinite(rawFill) && rawFill > 0 ? rawFill : priceForSizing;
+  const notionalUsd = volNum > 0 && executedPrice > 0 ? volNum * executedPrice : undefined;
+  const marginUsd = notionalUsd && leverage > 0 ? notionalUsd / leverage : undefined;
   const orderTypeLabelFa =
     orderType === 'limit' && futuresParams.price ? `لیمیت $${futuresParams.price}` : 'مارکت';
   return {
     ok: true,
     status: res.httpStatus,
     orderId,
+    executedPrice: executedPrice > 0 ? executedPrice : undefined,
+    filledQty: volNum > 0 ? volNum : undefined,
+    notionalUsd,
+    marginUsd,
+    leverage,
+    priceSource: Number.isFinite(rawFill) && rawFill > 0 ? 'exchange_fill' : 'estimated',
     summaryFa: `سفارش فیوچرز LBank ثبت شد (${resolved.futuresSymbol} · ${direction} · ${orderTypeLabelFa} · ${leverage}x · حجم ${formattedVol})`,
   };
 }

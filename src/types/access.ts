@@ -38,6 +38,10 @@ export type SiteFeatureId =
 
 export type SiteFeatureAccessMode = 'free' | 'vip';
 
+export type UserFeatureOverride = 'allow' | 'deny';
+export type UserFeatureOverrideInput = 'inherit' | 'allow' | 'deny';
+export type UserFeatureOverridesMap = Partial<Record<SiteFeatureId, UserFeatureOverride>>;
+
 export type SiteFeatureCategory = 'backtest' | 'chart' | 'markets' | 'alerts' | 'community';
 
 export interface SiteFeatureGateItem {
@@ -86,6 +90,7 @@ export interface UserAccessStatus {
   chatMenuEnabled: boolean;
   tabLimits?: WorkspaceTabLimitsConfig;
   featureGates: Record<SiteFeatureId, SiteFeatureAccessMode>;
+  featureOverrides?: UserFeatureOverridesMap;
 }
 
 export interface AdminUserRecord {
@@ -106,6 +111,7 @@ export interface AdminUserRecord {
   hasServerPassword?: boolean;
   emailVerified?: boolean;
   passwordUpdatedAtMs?: number | null;
+  featureOverrides?: UserFeatureOverridesMap;
 }
 
 export interface AuthMailSupportSettingsView {

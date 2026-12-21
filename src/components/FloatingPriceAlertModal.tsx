@@ -10,10 +10,13 @@ import {
   Check,
   Code2,
   Droplets,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
   GripHorizontal,
+  History,
+  KeyRound,
   Pause,
   Play,
   RotateCcw,
@@ -42,6 +45,7 @@ import {
   type VolumeMaType,
 } from '../lib/alertEvaluators';
 import { formatEntryCandleRulesSummaryEn } from '../lib/entryCandleFilter';
+import { countActiveEntryFilters, formatEntryFiltersSummaryEn } from '../lib/entryFilters';
 import {
   buildDefaultAlertMessage,
   dispatchRemoteAlertChannels,
@@ -69,6 +73,7 @@ import {
   type ExchangeWebhookPresetId,
 } from '../lib/exchangeWebhooks';
 import { ExchangeOrderTypesSection } from './ExchangeOrderTypesSection';
+import { CompoundPctInput } from './CompoundPctInput';
 import { formatAssetPrice } from '../lib/format';
 import { fetchLBankStatus } from '../lib/lbankClient';
 import { LBankDirectApiPanel } from './LBankDirectApiPanel';
@@ -80,11 +85,19 @@ import { fetchBingxStatus } from '../lib/bingxClient';
 import { BingxDirectApiPanel } from './BingxDirectApiPanel';
 import { fetchHyperliquidStatus } from '../lib/hyperliquidClient';
 import { HyperliquidDirectApiPanel } from './HyperliquidDirectApiPanel';
+import { ExchangeApiProfilesManager } from './ExchangeApiProfilesManager';
+import { AlertIsolatedHistoryPanel } from './AlertIsolatedHistoryPanel';
+import {
+  fetchExchangeProfiles,
+  getDirectExchangeMeta,
+  type AlertExchangeTarget,
+  type PublicExchangeProfile,
+} from '../lib/exchangeProfilesClient';
 
 const ALERT_PANEL_OPACITY_KEY = 'ethlab_floating_alert_opacity_v1';
 const ALERT_TIMEFRAMES: Timeframe[] = ['1s', '5s', '10s', '15s', '30s', '45s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
 
-export type FloatingAlertTab = 'create' | 'list' | 'channels';
+export type FloatingAlertTab = 'create' | 'list' | 'history' | 'channels';
 
 export interface CreateAlertInput {
   kind: AlertKind;
@@ -113,6 +126,7 @@ export interface CreateAlertInput {
   compoundEnabled?: boolean;
   compoundInitialSize?: number;
   compoundReinvestPct?: number;
+  exchangeTargets?: AlertExchangeTarget[];
 }
 
 interface FloatingPriceAlertModalProps {
@@ -146,6 +160,7 @@ interface FloatingPriceAlertModalProps {
   onDeleteAlert: (alertId: string) => void;
   onUpdateChannels: (next: AlertChannelsConfig) => void;
   onTestBrowserAlert: () => void;
+  onOpenAlertInNewTab?: (alert: PriceAlert) => void;
   tabBadgeLabel?: string;
 }
 
@@ -210,6 +225,7 @@ export function FloatingPriceAlertModal({
   onDeleteAlert,
   onUpdateChannels,
   onTestBrowserAlert,
+  onOpenAlertInNewTab,
   tabBadgeLabel,
 }: FloatingPriceAlertModalProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -256,10 +272,18 @@ export function FloatingPriceAlertModal({
   const [volumeThresholdInput, setVolumeThresholdInput] = useState<string>('');
   const [volumeMaMultInput, setVolumeMaMultInput] = useState<string>('1');
 
-  // List filter state
+  // List filter & per-alert history state
   const [showAllPairs, setShowAllPairs] = useState<boolean>(false);
   const [listFeedback, setListFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const userTouchedExchangeRef = useRef(false);
+  const [selectedHistoryAlertId, setSelectedHistoryAlertId] = useState<string | null>(null);
+
+  // Named multi-API profiles state
+  const [exchangeProfiles, setExchangeProfiles] = useState<PublicExchangeProfile[]>([]);
+  const [profilesOutboundIp, setProfilesOutboundIp] = useState<string | null>(null);
+  const [profilesLoading, setProfilesLoading] = useState<boolean>(false);
+  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([]);
+  const [targetOrderSizes, setTargetOrderSizes] = useState<Record<string, string>>({});
 
   // Channels tab UI state
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
@@ -530,6 +554,40 @@ export function FloatingPriceAlertModal({
         : isDirectHyperliquid
           ? 'Hyperliquid'
           : 'LBank';
+  const refreshExchangeProfiles = async () => {
+    if (!alertOwnerKey) return;
+    setProfilesLoading(true);
+    const res = await fetchExchangeProfiles(alertOwnerKey);
+    setProfilesLoading(false);
+    if (res.ok) {
+      setExchangeProfiles(res.profiles);
+      if (res.outboundIp !== undefined) setProfilesOutboundIp(res.outboundIp ?? null);
+      setSelectedProfileIds((prev) => prev.filter((id) => res.profiles.some((p) => p.id === id)));
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !alertOwnerKey) return;
+    void refreshExchangeProfiles();
+  }, [open, alertOwnerKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const resolvedExchangeTargets = useMemo<AlertExchangeTarget[]>(() => {
+    if (selectedProfileIds.length === 0) return [];
+    const list: AlertExchangeTarget[] = [];
+    for (const id of selectedProfileIds) {
+      const p = exchangeProfiles.find((x) => x.id === id);
+      if (!p) continue;
+      const customSize = (targetOrderSizes[id] || '').trim();
+      list.push({
+        profileId: p.id,
+        exchange: p.exchange,
+        label: p.label,
+        orderSize: customSize || undefined,
+      });
+    }
+    return list;
+  }, [selectedProfileIds, exchangeProfiles, targetOrderSizes]);
+
   const exchangeReady = isDirectLBank
     ? lbankConfigured
     : isDirectMexc
@@ -541,6 +599,7 @@ export function FloatingPriceAlertModal({
           : isDirectHyperliquid
             ? hyperliquidConfigured
             : Boolean(channels.exchangeWebhook.webhookUrl.trim());
+  const effectiveExchangeReady = resolvedExchangeTargets.length > 0 || exchangeReady;
 
   const parsedTargetPrice = useMemo(() => {
     const cleaned = priceInput.replace(/,/g, '').trim();
@@ -777,15 +836,15 @@ export function FloatingPriceAlertModal({
     }
 
     if (useExchange) {
-      if (!exchangeReady) {
+      if (!effectiveExchangeReady) {
         setFormError(
           isDirectExchange
-            ? `برای اتصال مستقیم ${directExchangeName}، ابتدا API Key و API Secret را در تب «تنظیمات کانال‌ها» روی سرور ذخیره کنید.`
-            : `برای ارسال سیگنال به صرافی ${selectedExchangePreset.shortName}، ابتدا آدرس Webhook API را در تب «تنظیمات کانال‌ها» وارد کنید.`
+            ? `برای ارسال به صرافی، حداقل یک API نام‌گذاری‌شده انتخاب کنید یا کلید ${directExchangeName} را در تب «تنظیمات کانال‌ها» ثبت کنید.`
+            : `برای ارسال سیگنال به صرافی ${selectedExchangePreset.shortName}، ابتدا آدرس Webhook API یا یک پروفایل API در تب «تنظیمات کانال‌ها» ثبت کنید.`
         );
         return;
       }
-      if (!isDirectExchange && !exchangeTemplatePreview.ok) {
+      if (resolvedExchangeTargets.length === 0 && !isDirectExchange && !exchangeTemplatePreview.ok) {
         setFormError(exchangeTemplatePreview.error);
         return;
       }
@@ -917,6 +976,8 @@ export function FloatingPriceAlertModal({
       compoundEnabled: isPineCompound,
       compoundInitialSize: isPineCompound ? parsedCompoundStart : undefined,
       compoundReinvestPct: isPineCompound ? channels.exchangeWebhook.compoundReinvestPct ?? 100 : undefined,
+      exchangeTargets:
+        useExchange && resolvedExchangeTargets.length > 0 ? resolvedExchangeTargets : undefined,
     });
     setSubmitting(false);
 
@@ -926,7 +987,9 @@ export function FloatingPriceAlertModal({
     }
 
     const exSuffix = useExchange
-      ? ` + ارسال خودکار به ${selectedExchangePreset.shortName}`
+      ? resolvedExchangeTargets.length > 0
+        ? ` + ارسال هم‌زمان به ${resolvedExchangeTargets.length} API (${resolvedExchangeTargets.map((t) => t.label).join('، ')})`
+        : ` + ارسال خودکار به ${selectedExchangePreset.shortName}`
       : '';
     if (alertKind === 'price') {
       setCreatedNotice(
@@ -1199,14 +1262,14 @@ export function FloatingPriceAlertModal({
 
       {/* Navigation Tabs */}
       <div
-        className={`grid grid-cols-3 border-b shrink-0 text-[11.5px] font-semibold ${
+        className={`grid grid-cols-4 border-b shrink-0 text-[11px] font-semibold ${
           isDark ? 'border-slate-800/90 bg-slate-950/40' : 'border-slate-200 bg-slate-50/80'
         }`}
       >
         <button
           type="button"
           onClick={() => setTab('create')}
-          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
             tab === 'create'
               ? isDark
                 ? 'border-amber-400 text-amber-300 bg-amber-500/5'
@@ -1216,14 +1279,14 @@ export function FloatingPriceAlertModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <Bell className="w-3.5 h-3.5" />
+          <Bell className="w-3.5 h-3.5 shrink-0" />
           هشدار جدید
         </button>
 
         <button
           type="button"
           onClick={() => setTab('list')}
-          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
             tab === 'list'
               ? isDark
                 ? 'border-amber-400 text-amber-300 bg-amber-500/5'
@@ -1233,9 +1296,9 @@ export function FloatingPriceAlertModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <span>هشدارهای فعال</span>
+          <span>هشدارها</span>
           <span
-            className={`font-mono-num tabular-nums text-[10.5px] ${
+            className={`font-mono-num tabular-nums text-[10px] ${
               activePairActiveCount > 0
                 ? isDark
                   ? 'text-amber-400'
@@ -1251,8 +1314,25 @@ export function FloatingPriceAlertModal({
 
         <button
           type="button"
+          onClick={() => setTab('history')}
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            tab === 'history'
+              ? isDark
+                ? 'border-amber-400 text-amber-300 bg-amber-500/5'
+                : 'border-amber-600 text-amber-700 bg-amber-50/70'
+              : isDark
+                ? 'border-transparent text-slate-400 hover:text-slate-200'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <History className="w-3.5 h-3.5 shrink-0" />
+          تاریخچه هر الرت
+        </button>
+
+        <button
+          type="button"
           onClick={() => setTab('channels')}
-          className={`py-2 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+          className={`py-2 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
             tab === 'channels'
               ? isDark
                 ? 'border-amber-400 text-amber-300 bg-amber-500/5'
@@ -1262,8 +1342,8 @@ export function FloatingPriceAlertModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <Send className="w-3.5 h-3.5" />
-          تنظیمات کانال‌ها
+          <Send className="w-3.5 h-3.5 shrink-0" />
+          کانال‌ها و API
         </button>
       </div>
 
@@ -1760,7 +1840,8 @@ export function FloatingPriceAlertModal({
                       (activePineBacktestSettings.stopLossEnabled ?? activePineBacktestSettings.stopLossPct > 0) ||
                       (activePineBacktestSettings.takeProfitEnabled ?? activePineBacktestSettings.takeProfitPct > 0) ||
                       (activePineBacktestSettings.entryPreCloseMs ?? 0) > 0 ||
-                      Boolean(activePineBacktestSettings.maxEntryCandleSizeEnabled)
+                      Boolean(activePineBacktestSettings.maxEntryCandleSizeEnabled) ||
+                      countActiveEntryFilters(activePineBacktestSettings) > 0
                         ? isDark
                           ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
                           : 'border-amber-300 bg-amber-50 text-amber-900'
@@ -1787,6 +1868,7 @@ export function FloatingPriceAlertModal({
                           ? `Entry -${Math.round(activePineBacktestSettings.entryPreCloseMs ?? 0)}ms`
                           : null,
                         formatEntryCandleRulesSummaryEn(activePineBacktestSettings),
+                        ...formatEntryFiltersSummaryEn(activePineBacktestSettings),
                       ]
                         .filter(Boolean)
                         .join(' · ') || 'فقط سیگنال استراتژی (بدون SL/TP/TSL)'}
@@ -1850,30 +1932,38 @@ export function FloatingPriceAlertModal({
                         </div>
                         <div className="space-y-1">
                           <label className={`block text-[10px] font-semibold ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
-                            درصد برگشت سود به معامله بعدی
+                            درصد برگشت سود به معامله بعدی (۱ تا ۱۰۰٪)
                           </label>
-                          <div className="grid grid-cols-3 gap-1">
-                            {([50, 75, 100] as const).map((pct) => {
-                              const active = (channels.exchangeWebhook.compoundReinvestPct ?? 100) === pct;
-                              return (
-                                <button
-                                  key={pct}
-                                  type="button"
-                                  onClick={() => updateExchangeConfig({ compoundReinvestPct: pct })}
-                                  className={`py-1 rounded border text-[10px] font-mono-num font-bold cursor-pointer transition-colors ${
-                                    active
-                                      ? isDark
-                                        ? 'border-emerald-400/80 bg-emerald-500/20 text-emerald-200'
-                                        : 'border-emerald-500 bg-emerald-100 text-emerald-800'
-                                      : isDark
-                                        ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
-                                        : 'border-slate-200 bg-white text-slate-600'
-                                  }`}
-                                >
-                                  {pct}%
-                                </button>
-                              );
-                            })}
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <CompoundPctInput
+                              value={channels.exchangeWebhook.compoundReinvestPct ?? 100}
+                              onChange={(pct) => updateExchangeConfig({ compoundReinvestPct: pct })}
+                              isDark={isDark}
+                              size="sm"
+                            />
+                            <div className="flex-1 grid grid-cols-4 gap-1 min-w-[130px]">
+                              {([25, 50, 75, 100] as const).map((pct) => {
+                                const active = (channels.exchangeWebhook.compoundReinvestPct ?? 100) === pct;
+                                return (
+                                  <button
+                                    key={pct}
+                                    type="button"
+                                    onClick={() => updateExchangeConfig({ compoundReinvestPct: pct })}
+                                    className={`py-1 rounded border text-[10px] font-mono-num font-bold cursor-pointer transition-colors ${
+                                      active
+                                        ? isDark
+                                          ? 'border-emerald-400/80 bg-emerald-500/20 text-emerald-200'
+                                          : 'border-emerald-500 bg-emerald-100 text-emerald-800'
+                                        : isDark
+                                          ? 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                                          : 'border-slate-200 bg-white text-slate-600'
+                                    }`}
+                                  >
+                                    {pct}%
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -2322,7 +2412,7 @@ export function FloatingPriceAlertModal({
                   </span>
                   <span
                     className={`text-[9.5px] shrink-0 font-semibold ${
-                      exchangeReady
+                      effectiveExchangeReady
                         ? isDark
                           ? 'text-emerald-400'
                           : 'text-emerald-600'
@@ -2331,9 +2421,118 @@ export function FloatingPriceAlertModal({
                           : 'text-amber-600'
                     }`}
                   >
-                    {exchangeReady ? `${selectedExchangePreset.shortName} آماده` : 'تنظیم‌نشده'}
+                    {resolvedExchangeTargets.length > 0
+                      ? `${resolvedExchangeTargets.length} API انتخاب‌شده`
+                      : exchangeReady
+                        ? `${selectedExchangePreset.shortName} آماده`
+                        : 'تنظیم‌نشده'}
                   </span>
                 </label>
+
+                {/* Simultaneous Multi-API / Multi-Exchange Target Picker */}
+                {useExchange && (
+                  <div
+                    className={`col-span-2 rounded-lg border p-2 space-y-1.5 ${
+                      isDark
+                        ? 'border-indigo-500/35 bg-indigo-500/[0.06]'
+                        : 'border-indigo-200 bg-indigo-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-bold flex items-center gap-1 text-indigo-600 dark:text-indigo-300">
+                        <KeyRound className="w-3 h-3 shrink-0" />
+                        <span>ارسال هم‌زمان به چند API / صرافی (اختیاری):</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTab('channels')}
+                        className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                      >
+                        + مدیریت / افزودن API
+                      </button>
+                    </div>
+
+                    {exchangeProfiles.length === 0 ? (
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        هنوز API نام‌گذاری‌شده‌ای ثبت نشده؛ می‌توانید در تب «کانال‌ها و API» چندین API با نام دلخواه برای هر صرافی بسازید و اینجا چندتایی انتخاب کنید.
+                      </p>
+                    ) : (
+                      <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
+                        {exchangeProfiles.map((prof) => {
+                          const checked = selectedProfileIds.includes(prof.id);
+                          const meta = getDirectExchangeMeta(prof.exchange);
+                          return (
+                            <div
+                              key={prof.id}
+                              className={`flex items-center justify-between gap-2 px-2 py-1 rounded-md border text-[10.5px] transition-colors ${
+                                checked
+                                  ? isDark
+                                    ? 'border-indigo-400/70 bg-indigo-500/15 text-slate-100'
+                                    : 'border-indigo-400 bg-white text-slate-900'
+                                  : isDark
+                                    ? 'border-slate-800 bg-slate-950/50 text-slate-400'
+                                    : 'border-slate-200 bg-white/70 text-slate-600'
+                              }`}
+                            >
+                              <label className="flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const nextChecked = e.target.checked;
+                                    setSelectedProfileIds((prev) =>
+                                      nextChecked
+                                        ? prev.includes(prof.id)
+                                          ? prev
+                                          : [...prev, prof.id]
+                                        : prev.filter((x) => x !== prof.id)
+                                    );
+                                  }}
+                                  className="accent-indigo-500 shrink-0"
+                                />
+                                <span
+                                  className={`px-1 py-0.5 rounded border text-[9px] font-bold shrink-0 ${meta.badgeClass}`}
+                                >
+                                  {meta.shortName}
+                                </span>
+                                <span className="font-semibold truncate">{prof.label}</span>
+                                <span dir="ltr" className="text-[9px] font-mono text-slate-400 shrink-0">
+                                  {prof.leverage}x
+                                </span>
+                              </label>
+
+                              {checked && (
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={targetOrderSizes[prof.id] ?? ''}
+                                  onChange={(e) =>
+                                    setTargetOrderSizes((prev) => ({
+                                      ...prev,
+                                      [prof.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={`حجم (${channels.exchangeWebhook.orderSize || '10'})`}
+                                  title="حجم اختصاصی این API (خالی = حجم پیش‌فرض)"
+                                  className={`w-20 px-1.5 py-0.5 rounded border text-[9.5px] font-mono outline-none ${
+                                    isDark
+                                      ? 'bg-slate-950 border-slate-700 text-slate-100'
+                                      : 'bg-slate-50 border-slate-300 text-slate-900'
+                                  }`}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {resolvedExchangeTargets.length > 0 && (
+                      <p className="text-[9.5px] text-emerald-600 dark:text-emerald-400 font-medium">
+                        با فعال شدن این الرت، سفارش به‌صورت هم‌زمان برای هر {resolvedExchangeTargets.length} API انتخاب‌شده ارسال می‌شود.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2514,9 +2713,23 @@ export function FloatingPriceAlertModal({
                   return (
                     <div
                       key={item.id}
-                      className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 ${subtleCardClass}`}
+                      className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 transition-colors ${subtleCardClass} ${
+                        onOpenAlertInNewTab
+                          ? isDark
+                            ? 'hover:border-indigo-500/50'
+                            : 'hover:border-indigo-400'
+                          : ''
+                      }`}
                     >
-                      <div className="min-w-0 space-y-0.5">
+                      <div
+                        className={`min-w-0 flex-1 space-y-0.5 ${onOpenAlertInNewTab ? 'cursor-pointer' : ''}`}
+                        onClick={() => onOpenAlertInNewTab?.(item)}
+                        title={
+                          onOpenAlertInNewTab
+                            ? 'کلیک کنید تا چارت و کل تنظیمات استراتژی این آلارم در یک تب جدید باز شود'
+                            : undefined
+                        }
+                      >
                         <div className="flex items-center gap-2 flex-wrap">
                           <span
                             dir={item.kind === 'price' ? 'ltr' : 'rtl'}
@@ -2535,6 +2748,16 @@ export function FloatingPriceAlertModal({
                               ۲۴/۷
                             </span>
                           )}
+                          {(item.hasChartSnapshot || item.chartSnapshot) && (
+                            <span
+                              className={`text-[9.5px] font-semibold inline-flex items-center gap-0.5 ${
+                                isDark ? 'text-indigo-300' : 'text-indigo-700'
+                              }`}
+                            >
+                              <ExternalLink className="w-2.5 h-2.5" />
+                              چارت ذخیره شده
+                            </span>
+                          )}
                           {showAllPairs && (
                             <span
                               dir="ltr"
@@ -2548,7 +2771,7 @@ export function FloatingPriceAlertModal({
                           <span className="truncate">{subtitle}</span>
                           <span>•</span>
                           <span>{item.frequency === 'once' ? 'یک‌بار' : 'تکرارشونده'}</span>
-                          <span className="inline-flex items-center gap-1 mr-1">
+                          <span className="inline-flex items-center gap-1 mr-1 flex-wrap">
                             {item.channels.browser && (
                               <span title="مرورگر">
                                 <Globe className="w-3 h-3" />
@@ -2569,19 +2792,35 @@ export function FloatingPriceAlertModal({
                                 <Webhook className="w-3 h-3 text-violet-400" />
                               </span>
                             )}
-                            {item.channels.exchange && (
-                              <span
-                                title={`ارسال خودکار به صرافی (${(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()})`}
-                                className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-bold ${
-                                  isDark
-                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                    : 'bg-amber-100 text-amber-800 border border-amber-300'
-                                }`}
-                              >
-                                <Zap className="w-2.5 h-2.5" />
-                                {(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()}
-                              </span>
-                            )}
+                            {item.channels.exchange &&
+                              (item.exchangeTargets && item.exchangeTargets.length > 0 ? (
+                                item.exchangeTargets.map((t) => {
+                                  const meta = getDirectExchangeMeta(t.exchange);
+                                  return (
+                                    <span
+                                      key={t.profileId}
+                                      title={`ارسال همزمان به ${t.label} (${meta.shortName})`}
+                                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[9px] font-bold ${meta.badgeClass}`}
+                                    >
+                                      <Zap className="w-2.5 h-2.5" />
+                                      {t.label}
+                                      <span className="opacity-75">({meta.shortName})</span>
+                                    </span>
+                                  );
+                                })
+                              ) : (
+                                <span
+                                  title={`ارسال خودکار به صرافی (${(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()})`}
+                                  className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-bold ${
+                                    isDark
+                                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                                  }`}
+                                >
+                                  <Zap className="w-2.5 h-2.5" />
+                                  {(item.exchangePresetId || selectedExchangePreset.shortName).toUpperCase()}
+                                </span>
+                              ))}
                           </span>
                         </div>
                         {item.lastEvalError && (
@@ -2691,6 +2930,35 @@ export function FloatingPriceAlertModal({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {onOpenAlertInNewTab && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenAlertInNewTab(item)}
+                            title="باز کردن چارت و استراتژی این آلارم در یک تب جدید"
+                            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                              isDark
+                                ? 'border-indigo-500/40 text-indigo-300 hover:bg-indigo-500/15'
+                                : 'border-indigo-300 text-indigo-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedHistoryAlertId(item.id);
+                            setTab('history');
+                          }}
+                          title="مشاهده تاریخچه مجزای این آلارم"
+                          className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                            isDark
+                              ? 'border-slate-700 text-sky-300 hover:bg-sky-500/15'
+                              : 'border-slate-300 text-sky-700 hover:bg-sky-50'
+                          }`}
+                        >
+                          <History className="w-3.5 h-3.5" />
+                        </button>
                         {onToggleAlertExchange && (
                           <button
                             type="button"
@@ -2793,8 +3061,32 @@ export function FloatingPriceAlertModal({
           </div>
         )}
 
+        {tab === 'history' && (
+          <AlertIsolatedHistoryPanel
+            isDark={isDark}
+            ownerKey={alertOwnerKey}
+            alerts={alerts}
+            selectedAlertId={selectedHistoryAlertId}
+            onSelectAlertId={setSelectedHistoryAlertId}
+            onOpenAlertInNewTab={onOpenAlertInNewTab}
+          />
+        )}
+
         {tab === 'channels' && (
           <div className="space-y-3">
+            {/* Multi-API Named Profiles Manager */}
+            <ExchangeApiProfilesManager
+              ownerKey={alertOwnerKey}
+              profiles={exchangeProfiles}
+              outboundIp={profilesOutboundIp}
+              loading={profilesLoading}
+              onRefresh={() => void refreshExchangeProfiles()}
+              onProfilesChanged={(next) => {
+                setExchangeProfiles(next);
+                setSelectedProfileIds((prev) => prev.filter((id) => next.some((p) => p.id === id)));
+              }}
+            />
+
             {/* Exchange Signal Bot Webhook Section */}
             <div className={`rounded-lg border p-2.5 space-y-2.5 ${subtleCardClass}`}>
               <div className="flex items-center justify-between gap-2">
@@ -3047,8 +3339,14 @@ export function FloatingPriceAlertModal({
                     <span>محاسبه سود مرکب (Compound) برای آلارم‌های استراتژی</span>
                   </label>
                   {channels.exchangeWebhook.compoundEnabled && (
-                    <div className="flex items-center gap-1">
-                      {([50, 75, 100] as const).map((pct) => (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <CompoundPctInput
+                        value={channels.exchangeWebhook.compoundReinvestPct ?? 100}
+                        onChange={(pct) => updateExchangeConfig({ compoundReinvestPct: pct })}
+                        isDark={isDark}
+                        size="xs"
+                      />
+                      {([25, 50, 75, 100] as const).map((pct) => (
                         <button
                           key={pct}
                           type="button"

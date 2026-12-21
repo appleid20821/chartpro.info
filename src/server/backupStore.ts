@@ -538,6 +538,8 @@ export async function createFullSiteBackup(label?: string): Promise<BackupArchiv
     '.cache/admin-api-config.json',
     '.cache/server-alerts.json',
     '.cache/workspace-profiles.json',
+    '.cache/master-backups',
+    '.cache/iptv-library',
   ];
   for (const rel of persistentCacheEntries) {
     const abs = path.resolve(ROOT_DIR, rel);

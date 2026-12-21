@@ -21,6 +21,12 @@ import { executeMexcOrder } from './mexcApi.ts';
 import { executeTabdealOrder } from './tabdealApi.ts';
 import { executeBingxOrder } from './bingxApi.ts';
 import { executeHyperliquidOrder } from './hyperliquidApi.ts';
+import {
+  getDecryptedExchangeProfile,
+  getDefaultExchangeProfileMeta,
+  isValidDirectExchangeId,
+  type DirectExchangeId,
+} from './exchangeProfilesStore.ts';
 
 export const TELEGRAM_TOKEN_REGEX = /^\d{6,15}:[A-Za-z0-9_-]{20,80}$/;
 export const TELEGRAM_CHAT_ID_REGEX = /^-?\d{4,20}$|^@[a-zA-Z0-9_]{4,40}$/;
@@ -219,12 +225,80 @@ export interface AlertDeliveryInput {
     limitOffsetPct?: number;
     customTemplate?: string;
   };
+  exchangeTargets?: AlertExchangeTargetInput[];
+}
+
+export interface AlertExchangeTargetInput {
+  profileId: string;
+  exchange: DirectExchangeId;
+  label: string;
+  orderSize?: string;
+  symbolOverride?: string;
+}
+
+export interface AlertExchangeDeliveryItem {
+  profileId?: string;
+  profileName?: string;
+  exchange: string;
+  ok: boolean;
+  status?: number;
+  error?: string;
+  preset?: string;
+  summaryFa?: string;
+  orderId?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  marketMode?: 'spot' | 'futures';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 export interface AlertDeliveryResult {
   telegram?: { ok: boolean; error?: string };
   webhook?: { ok: boolean; status?: number; error?: string };
-  exchange?: { ok: boolean; status?: number; error?: string; preset?: string; summaryFa?: string };
+  exchange?: {
+    ok: boolean;
+    status?: number;
+    error?: string;
+    preset?: string;
+    summaryFa?: string;
+    profileId?: string;
+    profileName?: string;
+    orderId?: string;
+    executedPrice?: number;
+    filledQty?: number;
+    notionalUsd?: number;
+    marginUsd?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+    reversedClose?: {
+      direction: 'long' | 'short';
+      entryPrice?: number;
+      exitPrice?: number;
+      quantity?: number;
+      leverage?: number;
+      realizedPnlUsd?: number;
+      feeUsd?: number;
+      priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+    };
+  };
+  exchangeResults?: AlertExchangeDeliveryItem[];
 }
 
 /**
@@ -437,8 +511,173 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
     );
   }
 
-  // 3. Exchange Signal Bot Webhook delivery (OKX, Bybit, Bitget, BingX/Pionex, 3Commas, Custom JSON)
-  if (input.exchangeWebhook?.enabled) {
+  // 3. Exchange Signal Bot Webhook OR Simultaneous Multi-API Direct Dispatch
+  const multiTargets = Array.isArray(input.exchangeTargets)
+    ? input.exchangeTargets.filter((t) => t && typeof t.profileId === 'string' && isValidDirectExchangeId(t.exchange)).slice(0, 10)
+    : [];
+
+  if (input.exchangeWebhook?.enabled && multiTargets.length > 0) {
+    tasks.push(
+      (async () => {
+        const ex = input.exchangeWebhook!;
+        const resolvedAction =
+          input.signalAction === 'buy' || input.signalAction === 'sell'
+            ? input.signalAction
+            : inferTradeActionFromSignal({
+                kind,
+                condition,
+                signalSummary,
+              });
+        const resolvedExec = resolveExchangeOrderExecution(ex, resolvedAction, Boolean(input.isExit));
+
+        const targetOutcomes = await Promise.all(
+          multiTargets.map(async (target): Promise<AlertExchangeDeliveryItem> => {
+            const preset = getExchangeWebhookPreset(target.exchange);
+            const prof = input.ownerHash
+              ? getDecryptedExchangeProfile(input.ownerHash, target.profileId)
+              : null;
+            if (!prof) {
+              return {
+                profileId: target.profileId,
+                profileName: target.label || preset.shortName,
+                exchange: target.exchange,
+                preset: preset.shortName,
+                ok: false,
+                error: `پروفایل API «${target.label || target.profileId}» یافت نشد یا حذف شده است.`,
+              };
+            }
+
+            const baseOrderInput = {
+              ownerHash: input.ownerHash,
+              isTest,
+              pairLabel,
+              symbol: input.symbol,
+              symbolOverride: target.symbolOverride || ex.symbolOverride,
+              action: resolvedAction,
+              orderType: resolvedExec.orderType,
+              price: safeTriggeredPrice,
+              limitOffsetPct: clampLimitOffsetPct(ex.limitOffsetPct ?? 0),
+              signedLimitOffset: resolvedExec.signedOffset,
+              limitOffsetMode: resolvedExec.offsetMode,
+              orderSize: target.orderSize || ex.orderSize,
+              isExit: Boolean(input.isExit),
+              closedDirection: input.closedDirection,
+            };
+
+            let execRes;
+            if (prof.exchange === 'mexc') {
+              execRes = await executeMexcOrder({
+                ...baseOrderInput,
+                credentialOverride: {
+                  apiKey: prof.apiKey,
+                  apiSecret: prof.apiSecret,
+                  marketMode: prof.marketMode,
+                  orderSizeUnit: prof.orderSizeUnit,
+                  leverage: prof.leverage,
+                  marginMode: prof.marginMode,
+                },
+              });
+            } else if (prof.exchange === 'tabdeal') {
+              execRes = await executeTabdealOrder({
+                ...baseOrderInput,
+                credentialOverride: {
+                  apiKey: prof.apiKey,
+                  apiSecret: prof.apiSecret,
+                  orderSizeUnit: prof.orderSizeUnit,
+                  leverage: prof.leverage,
+                  marginMode: prof.marginMode,
+                },
+              });
+            } else if (prof.exchange === 'bingx') {
+              execRes = await executeBingxOrder({
+                ...baseOrderInput,
+                credentialOverride: {
+                  apiKey: prof.apiKey,
+                  apiSecret: prof.apiSecret,
+                  orderSizeUnit: prof.orderSizeUnit,
+                  leverage: prof.leverage,
+                  marginMode: prof.marginMode,
+                },
+              });
+            } else if (prof.exchange === 'hyperliquid') {
+              execRes = await executeHyperliquidOrder({
+                ...baseOrderInput,
+                credentialOverride: {
+                  accountAddress: prof.accountAddress,
+                  apiPrivateKeyHex: prof.apiPrivateKeyHex,
+                  orderSizeUnit: prof.orderSizeUnit,
+                  leverage: prof.leverage,
+                  marginMode: prof.marginMode,
+                },
+              });
+            } else {
+              execRes = await executeLBankOrder({
+                ...baseOrderInput,
+                credentialOverride: {
+                  apiKey: prof.apiKey,
+                  apiSecret: prof.apiSecret,
+                  marketMode: prof.marketMode,
+                  orderSizeUnit: prof.orderSizeUnit,
+                  leverage: prof.leverage,
+                  marginMode: prof.marginMode,
+                },
+              });
+            }
+
+            return {
+              profileId: prof.id,
+              profileName: prof.label,
+              exchange: prof.exchange,
+              preset: preset.shortName,
+              marketMode: prof.marketMode,
+              ok: execRes.ok,
+              status: execRes.status,
+              summaryFa: execRes.summaryFa,
+              error: execRes.error,
+              orderId: execRes.orderId,
+              executedPrice: execRes.executedPrice,
+              filledQty: execRes.filledQty,
+              notionalUsd: execRes.notionalUsd,
+              marginUsd: execRes.marginUsd,
+              leverage: execRes.leverage ?? prof.leverage,
+              realizedPnlUsd: execRes.realizedPnlUsd,
+              feeUsd: execRes.feeUsd,
+              priceSource: execRes.priceSource,
+              reversedClose: execRes.reversedClose,
+            };
+          })
+        );
+
+        results.exchangeResults = targetOutcomes;
+        const okCount = targetOutcomes.filter((r) => r.ok).length;
+        const firstPrimary = targetOutcomes.find((r) => r.ok) ?? targetOutcomes[0];
+        const summaryParts = targetOutcomes.map((r) =>
+          r.ok
+            ? `${r.profileName || r.preset} ✓`
+            : `${r.profileName || r.preset} ✕${r.error ? ` (${r.error.slice(0, 60)})` : ''}`
+        );
+        results.exchange = {
+          ok: okCount > 0,
+          status: firstPrimary?.status,
+          preset: `${okCount}/${targetOutcomes.length} API`,
+          profileId: firstPrimary?.profileId,
+          profileName: firstPrimary?.profileName,
+          summaryFa: summaryParts.join(' · '),
+          error: okCount === 0 ? summaryParts.join(' · ') : undefined,
+          orderId: firstPrimary?.orderId,
+          executedPrice: firstPrimary?.executedPrice,
+          filledQty: firstPrimary?.filledQty,
+          notionalUsd: firstPrimary?.notionalUsd,
+          marginUsd: firstPrimary?.marginUsd,
+          leverage: firstPrimary?.leverage,
+          realizedPnlUsd: firstPrimary?.realizedPnlUsd,
+          feeUsd: firstPrimary?.feeUsd,
+          priceSource: firstPrimary?.priceSource,
+          reversedClose: firstPrimary?.reversedClose,
+        };
+      })()
+    );
+  } else if (input.exchangeWebhook?.enabled) {
     tasks.push(
       (async () => {
         const ex = input.exchangeWebhook!;
@@ -474,6 +713,9 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
                   : presetId === 'hyperliquid'
                     ? executeHyperliquidOrder
                     : executeLBankOrder;
+          const defaultMeta = input.ownerHash
+            ? getDefaultExchangeProfileMeta(input.ownerHash, presetId)
+            : null;
           const execRes = await execFn({
             ownerHash: input.ownerHash,
             isTest,
@@ -494,8 +736,20 @@ export async function deliverAlertNotifications(input: AlertDeliveryInput): Prom
             ok: execRes.ok,
             status: execRes.status,
             preset: preset.shortName,
+            profileId: defaultMeta?.id,
+            profileName: defaultMeta?.label || preset.shortName,
             summaryFa: execRes.summaryFa,
             error: execRes.error,
+            orderId: execRes.orderId,
+            executedPrice: execRes.executedPrice,
+            filledQty: execRes.filledQty,
+            notionalUsd: execRes.notionalUsd,
+            marginUsd: execRes.marginUsd,
+            leverage: execRes.leverage,
+            realizedPnlUsd: execRes.realizedPnlUsd,
+            feeUsd: execRes.feeUsd,
+            priceSource: execRes.priceSource,
+            reversedClose: execRes.reversedClose,
           };
           return;
         }
@@ -741,6 +995,7 @@ export function registerAlertRoutes(app: Express): void {
       telegram: body.telegram,
       webhook: body.webhook,
       exchangeWebhook: body.exchangeWebhook,
+      exchangeTargets: Array.isArray(body.exchangeTargets) ? body.exchangeTargets : undefined,
     });
 
     res.json({ ok: true, results });

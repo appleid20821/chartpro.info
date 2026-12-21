@@ -91,6 +91,13 @@ export interface TabdealOrderExecutionInput {
   leverageOverride?: number;
   marginModeOverride?: TabdealMarginMode;
   orderSizeUnitOverride?: TabdealOrderSizeUnit;
+  credentialOverride?: {
+    apiKey: string;
+    apiSecret: string;
+    orderSizeUnit: TabdealOrderSizeUnit;
+    leverage: number;
+    marginMode: TabdealMarginMode;
+  };
 }
 
 export interface TabdealOrderExecutionResult {
@@ -100,6 +107,24 @@ export interface TabdealOrderExecutionResult {
   alreadyClosed?: boolean;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 export interface TabdealLivePositionSnapshot {
@@ -342,6 +367,54 @@ function getDecryptedCredentials(ownerHash: string): {
   const apiSecret = decryptSecret(record.apiSecretEnc, activeEncKey);
   if (!apiKey || !apiSecret) return null;
   return { apiKey, apiSecret, record };
+}
+
+export function getDecryptedTabdealLegacyRecord(ownerHash: string): {
+  apiKey: string;
+  apiSecret: string;
+  orderSizeUnit: TabdealOrderSizeUnit;
+  leverage: number;
+  marginMode: TabdealMarginMode;
+  updatedAt: number;
+} | null {
+  const c = getDecryptedCredentials(ownerHash);
+  if (!c) return null;
+  return {
+    apiKey: c.apiKey,
+    apiSecret: c.apiSecret,
+    orderSizeUnit: c.record.orderSizeUnit,
+    leverage: c.record.leverage,
+    marginMode: c.record.marginMode,
+    updatedAt: c.record.updatedAt,
+  };
+}
+
+export function setTabdealActiveCredentialsFromProfile(
+  ownerHash: string,
+  params: {
+    apiKey: string;
+    apiSecret: string;
+    orderSizeUnit: TabdealOrderSizeUnit;
+    leverage: number;
+    marginMode: TabdealMarginMode;
+  }
+): void {
+  if (!ownerHash || !activeEncKey) return;
+  const idx = cachedRecords.findIndex((r) => r.ownerHash === ownerHash);
+  const next: TabdealCredentialRecord = {
+    ownerHash,
+    apiKeyEnc: encryptSecret(params.apiKey, activeEncKey),
+    apiSecretEnc: encryptSecret(params.apiSecret, activeEncKey),
+    apiKeyMasked: maskApiKey(params.apiKey),
+    orderSizeUnit: params.orderSizeUnit === 'base' ? 'base' : 'usdt',
+    leverage: Math.max(1, Math.min(125, Math.round(params.leverage || 10))),
+    marginMode: params.marginMode === 'cross' ? 'cross' : 'isolated',
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) cachedRecords[idx] = next;
+  else cachedRecords.push(next);
+  livePositionsCache.delete(ownerHash);
+  persistStoreToDisk();
 }
 
 function resolveTabdealSymbol(
@@ -1416,6 +1489,8 @@ async function fetchTabdealOpenSymbolPositions(
     side: 'long' | 'short';
     absQty: number;
     marginMode: TabdealMarginMode;
+    entryPrice?: number;
+    leverage?: number;
   }>;
 }> {
   const cleanTarget = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -1449,7 +1524,13 @@ async function fetchTabdealOpenSymbolPositions(
     return { verified: false, positions: [] };
   }
 
-  const out: Array<{ side: 'long' | 'short'; absQty: number; marginMode: TabdealMarginMode }> = [];
+  const out: Array<{
+    side: 'long' | 'short';
+    absQty: number;
+    marginMode: TabdealMarginMode;
+    entryPrice?: number;
+    leverage?: number;
+  }> = [];
   for (const r of rows) {
     const rClean = String(r.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (rClean !== cleanTarget) continue;
@@ -1468,10 +1549,14 @@ async function fetchTabdealOpenSymbolPositions(
       sym: cleanTarget,
       underscoreSym: primarySym,
     });
+    const rawEntry = Number(r.entryPrice ?? 0);
+    const rawLev = Number(r.leverage ?? 0);
     out.push({
       side: resolvedSide.side,
       absQty: Math.abs(amt),
       marginMode,
+      entryPrice: Number.isFinite(rawEntry) && rawEntry > 0 ? rawEntry : undefined,
+      leverage: Number.isFinite(rawLev) && rawLev > 0 ? rawLev : undefined,
     });
   }
   return { verified: true, positions: out };
@@ -1703,7 +1788,22 @@ export async function executeTabdealOrder(
     };
   }
 
-  const creds = getDecryptedCredentials(input.ownerHash);
+  const creds = input.credentialOverride
+    ? {
+        apiKey: input.credentialOverride.apiKey,
+        apiSecret: input.credentialOverride.apiSecret,
+        record: {
+          ownerHash: input.ownerHash,
+          apiKeyEnc: '',
+          apiSecretEnc: '',
+          apiKeyMasked: '',
+          orderSizeUnit: input.credentialOverride.orderSizeUnit,
+          leverage: input.credentialOverride.leverage,
+          marginMode: input.credentialOverride.marginMode,
+          updatedAt: Date.now(),
+        },
+      }
+    : getDecryptedCredentials(input.ownerHash);
   if (!creds) {
     return {
       ok: false,
@@ -1790,6 +1890,30 @@ export async function executeTabdealOrder(
 
   let apiSide: 'BUY' | 'SELL' = input.action === 'sell' ? 'SELL' : 'BUY';
   let reversedOppositeNote = '';
+  let closedEntryPrice: number | undefined;
+  let closedLeverage: number | undefined;
+  let closedSideMatched: 'long' | 'short' | undefined;
+  let reversedClose: TabdealOrderExecutionResult['reversedClose'];
+
+  const parseTabdealOrderFill = (rawObj: Record<string, unknown> | undefined) => {
+    if (!rawObj) return { avgPrice: undefined as number | undefined, execQty: undefined as number | undefined };
+    const avg = Number(rawObj.avgPrice ?? 0);
+    const execQty = Number(rawObj.executedQty ?? rawObj.origQty ?? 0);
+    const cumQuote = Number(rawObj.cumQuote ?? 0);
+    const px = Number(rawObj.price ?? 0);
+    const resolvedPx =
+      Number.isFinite(avg) && avg > 0
+        ? avg
+        : Number.isFinite(cumQuote) && cumQuote > 0 && Number.isFinite(execQty) && execQty > 0
+          ? cumQuote / execQty
+          : Number.isFinite(px) && px > 0
+            ? px
+            : undefined;
+    return {
+      avgPrice: resolvedPx,
+      execQty: Number.isFinite(execQty) && execQty > 0 ? execQty : undefined,
+    };
+  };
 
   if (input.isExit) {
     const targetSideToClose: 'long' | 'short' =
@@ -1824,6 +1948,9 @@ export async function executeTabdealOrder(
     if (matching && matching.absQty > 0) {
       // Lock close side and quantity strictly to the verified live position on Tabdeal
       apiSide = matching.side === 'short' ? 'BUY' : 'SELL';
+      closedSideMatched = matching.side;
+      closedEntryPrice = matching.entryPrice;
+      closedLeverage = matching.leverage;
       formattedQty = formatQtyByStep(matching.absQty, spec.qtyStep, spec.qtyDecimals) || trimZeros(String(matching.absQty));
     }
   } else {
@@ -1845,7 +1972,13 @@ export async function executeTabdealOrder(
       input.ownerHash
     ).catch(() => ({
       verified: false,
-      positions: [] as Array<{ side: 'long' | 'short'; absQty: number; marginMode: TabdealMarginMode }>,
+      positions: [] as Array<{
+        side: 'long' | 'short';
+        absQty: number;
+        marginMode: TabdealMarginMode;
+        entryPrice?: number;
+        leverage?: number;
+      }>,
     }));
     const opposite = openInfo.positions.find((p) => p.side === oppositeSide);
     if (opposite && opposite.absQty > 0) {
@@ -1867,6 +2000,24 @@ export async function executeTabdealOrder(
       ).catch(() => null);
       if (closeRes?.ok) {
         reversedOppositeNote = ` (پوزیشن ${oppositeSide === 'long' ? 'Long' : 'Short'} قبلی بسته شد)`;
+        const oppObj =
+          closeRes.data && typeof closeRes.data === 'object' ? (closeRes.data as Record<string, unknown>) : undefined;
+        const oppFill = parseTabdealOrderFill(oppObj);
+        const oppExitPx = oppFill.avgPrice ?? targetPrice;
+        const oppQtyNum = oppFill.execQty ?? opposite.absQty;
+        const oppPnl =
+          opposite.entryPrice && oppExitPx > 0 && oppQtyNum > 0
+            ? (oppositeSide === 'long' ? oppExitPx - opposite.entryPrice : opposite.entryPrice - oppExitPx) * oppQtyNum
+            : undefined;
+        reversedClose = {
+          direction: oppositeSide,
+          entryPrice: opposite.entryPrice,
+          exitPrice: oppExitPx > 0 ? oppExitPx : undefined,
+          quantity: oppQtyNum > 0 ? oppQtyNum : undefined,
+          leverage: opposite.leverage ?? leverage,
+          realizedPnlUsd: oppPnl,
+          priceSource: oppFill.avgPrice ? 'exchange_fill' : 'estimated',
+        };
       }
     }
 
@@ -1967,8 +2118,23 @@ export async function executeTabdealOrder(
     };
   }
 
-  const resObj = (res.data && typeof res.data === 'object' ? res.data : {}) as { orderId?: string | number };
+  const resObj = (res.data && typeof res.data === 'object' ? res.data : {}) as Record<string, unknown>;
   const orderId = resObj.orderId !== undefined && resObj.orderId !== null ? String(resObj.orderId) : undefined;
+  let fill = parseTabdealOrderFill(resObj);
+  if (!fill.avgPrice && orderId && orderType === 'market') {
+    const ordLookup = await callTabdealFapiWithFallback(
+      'GET',
+      ['/r/fapi/v1/order', '/fapi/v1/order'],
+      apiKey,
+      apiSecret,
+      { symbol: apiSymbol, orderId },
+      altSymbol
+    ).catch(() => null);
+    if (ordLookup?.ok && ordLookup.data && typeof ordLookup.data === 'object') {
+      fill = parseTabdealOrderFill(ordLookup.data as Record<string, unknown>);
+    }
+  }
+
   livePositionsCache.delete(input.ownerHash);
   clearSymbolSideHistoryCache(input.ownerHash, resolved.symbol);
   if (input.isExit) {
@@ -1978,6 +2144,17 @@ export async function executeTabdealOrder(
       side: apiSide === 'BUY' ? 'long' : 'short',
       updatedAt: Date.now(),
     });
+  }
+
+  const executedPrice = fill.avgPrice ?? (orderType === 'limit' ? Number(formattedPrice) : targetPrice);
+  const filledQty = fill.execQty ?? Number(formattedQty);
+  const effectiveLev = input.isExit ? (closedLeverage ?? leverage) : leverage;
+  const notionalUsd = filledQty > 0 && executedPrice > 0 ? filledQty * executedPrice : undefined;
+  const marginUsd = notionalUsd && effectiveLev > 0 ? notionalUsd / effectiveLev : undefined;
+  let realizedPnlUsd: number | undefined;
+  if (input.isExit && closedEntryPrice && executedPrice > 0 && filledQty > 0) {
+    const dir = closedSideMatched ?? (apiSide === 'BUY' ? 'short' : 'long');
+    realizedPnlUsd = (dir === 'long' ? executedPrice - closedEntryPrice : closedEntryPrice - executedPrice) * filledQty;
   }
 
   const actionLabelFa = input.isExit
@@ -1997,6 +2174,14 @@ export async function executeTabdealOrder(
     ok: true,
     status: res.httpStatus,
     orderId,
+    executedPrice: executedPrice > 0 ? executedPrice : undefined,
+    filledQty: filledQty > 0 ? filledQty : undefined,
+    notionalUsd,
+    marginUsd,
+    leverage: effectiveLev,
+    realizedPnlUsd,
+    priceSource: fill.avgPrice ? 'exchange_fill' : 'estimated',
+    reversedClose,
     summaryFa: `سفارش فیوچرز تبدیل ثبت شد (${resolved.symbol} · ${actionLabelFa} · ${orderTypeLabelFa} · ${leverage}x · ${formattedQty} ${resolved.base}${orderId ? ` · ID: ${orderId}` : ''})${reversedOppositeNote}`,
   };
 }

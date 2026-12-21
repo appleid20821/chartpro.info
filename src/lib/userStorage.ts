@@ -27,6 +27,7 @@ import {
   normalizeEntryCandleFilterLogic,
   sanitizeEntryCandleFilterRules,
 } from './entryCandleFilter';
+import { normalizeEntryFilters } from './entryFilters';
 import { isValidLanguageCode, sanitizeLanguage, type LanguageCode } from './i18n/languages';
 
 // Blueprint-synchronized validation constants (verbatim from firebase-blueprint.json)
@@ -146,6 +147,7 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
       typeof raw?.compoundProfit === 'boolean'
         ? raw.compoundProfit
         : (fallback.compoundProfit ?? false),
+    compoundProfitPct: Math.round(clamp(raw?.compoundProfitPct, fallback.compoundProfitPct ?? 100, 1, 100)),
     commissionPct: clamp(raw?.commissionPct, fallback.commissionPct, 0, 10),
     stopLossPct,
     takeProfitPct,
@@ -243,6 +245,7 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
     entryCandleFilterLogic: normalizeEntryCandleFilterLogic(
       raw?.entryCandleFilterLogic ?? fallback.entryCandleFilterLogic
     ),
+    entryFilters: normalizeEntryFilters(raw?.entryFilters, fallback.entryFilters),
   };
 }
 

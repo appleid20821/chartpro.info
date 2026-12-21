@@ -1,5 +1,10 @@
 import { auth } from './firebase';
 import type {
+  SiteFeatureId,
+  UserFeatureOverrideInput,
+  UserFeatureOverridesMap,
+} from '../types/access';
+import type {
   ChatBootstrapPayload,
   ChatDirectoryUser,
   ChatDmThread,
@@ -225,6 +230,25 @@ export async function apiChatBootstrap(walletAddress?: string | null): Promise<C
   return data;
 }
 
+export async function apiChatRefreshWsTicket(
+  walletAddress?: string | null
+): Promise<string | null> {
+  try {
+    const headers = await buildChatHeaders(true, walletAddress);
+    const res = await fetch('/api/chat/ws-ticket', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) return null;
+    const data = await parseJsonSafe<{ ok?: boolean; wsTicket?: string }>(res);
+    return typeof data.wsTicket === 'string' && data.wsTicket.trim() ? data.wsTicket.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function apiChatGetMessages(
   channelId: string,
   walletAddress?: string | null
@@ -429,6 +453,38 @@ export async function apiChatAdminSetTier(
   return data;
 }
 
+export async function apiChatAdminSetUserFeatures(
+  payload: {
+    email: string;
+    overrides: Partial<Record<SiteFeatureId, UserFeatureOverrideInput>>;
+    replaceAll?: boolean;
+  },
+  walletAddress?: string | null
+): Promise<{
+  ok: true;
+  email: string;
+  featureOverrides: UserFeatureOverridesMap;
+  directory: ChatDirectoryUser[];
+}> {
+  const headers = await buildChatHeaders(true, walletAddress);
+  const res = await fetch('/api/chat/admin/user-features', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{
+    ok: true;
+    email: string;
+    featureOverrides: UserFeatureOverridesMap;
+    directory: ChatDirectoryUser[];
+  }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در ویرایش امکانات کاربر', res.status, data);
+  }
+  return data;
+}
+
 export async function apiChatAdminHistory(
   params: { q?: string; type?: string },
   walletAddress?: string | null
@@ -521,6 +577,32 @@ export async function apiChatGuestInitSupport(guestName?: string): Promise<{
   return data;
 }
 
+export async function apiChatGuestGetMessages(): Promise<{
+  ok: true;
+  hasSession: boolean;
+  channelId: string | null;
+  guestId: string | null;
+  guestName: string;
+  messages: ChatMessage[];
+}> {
+  const res = await fetch('/api/chat/support/messages', {
+    method: 'GET',
+    credentials: 'include',
+  });
+  const data = await parseJsonSafe<{
+    ok: true;
+    hasSession: boolean;
+    channelId: string | null;
+    guestId: string | null;
+    guestName: string;
+    messages: ChatMessage[];
+  }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در دریافت پیام‌های پشتیبانی', res.status, data);
+  }
+  return data;
+}
+
 export async function apiChatGuestSendMessage(
   text: string,
   guestName?: string
@@ -549,6 +631,43 @@ export async function apiChatGuestSendMessage(
   }>(res);
   if (!res.ok) {
     throw new ChatApiError(data.error || 'خطا در ارسال پیام به مدیر', res.status, data);
+  }
+  return data;
+}
+
+export async function apiChatGuestUploadFile(payload: {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+  caption?: string;
+  guestName?: string;
+}): Promise<{
+  ok: true;
+  channelId: string;
+  guestId: string;
+  guestName: string;
+  file: ChatFileMeta;
+  message: ChatMessage;
+}> {
+  const res = await fetch('/api/chat/support/files', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ETHLab',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe<{
+    ok: true;
+    channelId: string;
+    guestId: string;
+    guestName: string;
+    file: ChatFileMeta;
+    message: ChatMessage;
+  }>(res);
+  if (!res.ok) {
+    throw new ChatApiError(data.error || 'خطا در ارسال فایل به مدیر', res.status, data);
   }
   return data;
 }
@@ -590,6 +709,7 @@ export async function apiChatAdminDeleteSupportThread(
 
 export interface ChatWsCallbacks {
   walletAddress?: string | null;
+  initialWsTicket?: string | null;
   initialStealth: boolean;
   onReady?: (payload: { role: ChatRole; stealth: boolean; onlineUsers: ChatOnlineUser[] }) => void;
   onPresence?: (onlineUsers: ChatOnlineUser[]) => void;
@@ -601,6 +721,7 @@ export interface ChatWsCallbacks {
   onKicked?: (moderation: ChatModerationState) => void;
   onUnkicked?: (moderation: ChatModerationState) => void;
   onRoleUpdated?: (role: ChatRole) => void;
+  onFeaturesUpdated?: (featureOverrides: UserFeatureOverridesMap) => void;
   onModerationUpdated?: (moderation: ChatModerationState) => void;
   onFileShared?: (file: ChatFileMeta) => void;
   onStealthUpdated?: (stealth: boolean) => void;
@@ -618,6 +739,8 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let stealthDesired = callbacks.initialStealth;
+  let cachedWsTicket: string | null = callbacks.initialWsTicket || null;
+  let authErrorRetries = 0;
   let attempt = 0;
 
   const cleanupTimers = () => {
@@ -646,11 +769,15 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
     ws.onopen = async () => {
       attempt = 0;
       const token = await getFirebaseIdTokenSafe();
+      if (!cachedWsTicket) {
+        cachedWsTicket = await apiChatRefreshWsTicket(callbacks.walletAddress);
+      }
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({
             type: 'auth',
             token,
+            wsTicket: cachedWsTicket || undefined,
             walletAddress: callbacks.walletAddress || undefined,
             stealth: stealthDesired,
           })
@@ -725,6 +852,13 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
               callbacks.onRoleUpdated?.(data.role as ChatRole);
             }
             break;
+          case 'chat:features_updated':
+            callbacks.onFeaturesUpdated?.(
+              data.featureOverrides && typeof data.featureOverrides === 'object'
+                ? (data.featureOverrides as UserFeatureOverridesMap)
+                : {}
+            );
+            break;
           case 'chat:moderation_updated':
             if (data.moderation && typeof data.moderation === 'object') {
               callbacks.onModerationUpdated?.(data.moderation as ChatModerationState);
@@ -749,8 +883,14 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
     ws.onclose = (ev) => {
       cleanupTimers();
       callbacks.onConnectionChange?.(false);
-      // Do not loop reconnect if explicitly unauthorized or disabled by admin
-      if (ev.code === 4003 || ev.code === 4008) return;
+      // Stop immediately if explicitly disabled by admin
+      if (ev.code === 4008) return;
+      // On 4003 (e.g. expired WS ticket), clear cached ticket and retry up to 2 times with a freshly fetched ticket
+      if (ev.code === 4003) {
+        cachedWsTicket = null;
+        if (authErrorRetries >= 2) return;
+        authErrorRetries += 1;
+      }
       scheduleReconnect();
     };
 
@@ -794,6 +934,7 @@ export function connectChatWebSocket(callbacks: ChatWsCallbacks): ChatWsControll
 
 export interface GuestSupportWsCallbacks {
   wsTicket: string;
+  getFreshWsTicket?: () => Promise<string | null>;
   onReady?: (payload: { channelId: string; guestId: string; guestName: string }) => void;
   onMessage?: (msg: ChatMessage) => void;
   onMessageDeleted?: (messageId: string, channelId: string) => void;
@@ -806,6 +947,8 @@ export function connectGuestSupportWebSocket(callbacks: GuestSupportWsCallbacks)
   let closedByClient = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let currentTicket: string | null = callbacks.wsTicket || null;
+  let authRetries = 0;
   let attempt = 0;
 
   const cleanupTimers = () => {
@@ -840,10 +983,13 @@ export function connectGuestSupportWebSocket(callbacks: GuestSupportWsCallbacks)
       return;
     }
 
-    ws.onopen = () => {
+    ws.onopen = async () => {
       attempt = 0;
+      if (!currentTicket && callbacks.getFreshWsTicket) {
+        currentTicket = await callbacks.getFreshWsTicket().catch(() => null);
+      }
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'auth_guest', wsTicket: callbacks.wsTicket }));
+        ws.send(JSON.stringify({ type: 'auth_guest', wsTicket: currentTicket || undefined }));
       }
       pingTimer = setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
@@ -888,7 +1034,11 @@ export function connectGuestSupportWebSocket(callbacks: GuestSupportWsCallbacks)
     ws.onclose = (ev) => {
       cleanupTimers();
       callbacks.onConnectionChange?.(false);
-      if (ev.code === 4003) return;
+      if (ev.code === 4003) {
+        currentTicket = null;
+        if (!callbacks.getFreshWsTicket || authRetries >= 2) return;
+        authRetries += 1;
+      }
       scheduleReconnect();
     };
 

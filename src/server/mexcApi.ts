@@ -74,6 +74,14 @@ export interface MexcOrderExecutionInput {
   leverageOverride?: number;
   marginModeOverride?: MexcMarginMode;
   orderSizeUnitOverride?: MexcOrderSizeUnit;
+  credentialOverride?: {
+    apiKey: string;
+    apiSecret: string;
+    marketMode: MexcMarketMode;
+    orderSizeUnit: MexcOrderSizeUnit;
+    leverage: number;
+    marginMode: MexcMarginMode;
+  };
 }
 
 export interface MexcOrderExecutionResult {
@@ -83,6 +91,24 @@ export interface MexcOrderExecutionResult {
   alreadyClosed?: boolean;
   summaryFa?: string;
   error?: string;
+  executedPrice?: number;
+  filledQty?: number;
+  notionalUsd?: number;
+  marginUsd?: number;
+  leverage?: number;
+  realizedPnlUsd?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  reversedClose?: {
+    direction: 'long' | 'short';
+    entryPrice?: number;
+    exitPrice?: number;
+    quantity?: number;
+    leverage?: number;
+    realizedPnlUsd?: number;
+    feeUsd?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+  };
 }
 
 export interface MexcLivePositionSnapshot {
@@ -337,6 +363,58 @@ function getDecryptedCredentials(ownerHash: string): {
   const apiSecret = decryptSecret(record.apiSecretEnc, activeEncKey);
   if (!apiKey || !apiSecret) return null;
   return { apiKey, apiSecret, record };
+}
+
+export function getDecryptedMexcLegacyRecord(ownerHash: string): {
+  apiKey: string;
+  apiSecret: string;
+  marketMode: MexcMarketMode;
+  orderSizeUnit: MexcOrderSizeUnit;
+  leverage: number;
+  marginMode: MexcMarginMode;
+  updatedAt: number;
+} | null {
+  const c = getDecryptedCredentials(ownerHash);
+  if (!c) return null;
+  return {
+    apiKey: c.apiKey,
+    apiSecret: c.apiSecret,
+    marketMode: c.record.marketMode,
+    orderSizeUnit: c.record.orderSizeUnit,
+    leverage: c.record.leverage,
+    marginMode: c.record.marginMode,
+    updatedAt: c.record.updatedAt,
+  };
+}
+
+export function setMexcActiveCredentialsFromProfile(
+  ownerHash: string,
+  params: {
+    apiKey: string;
+    apiSecret: string;
+    marketMode: MexcMarketMode;
+    orderSizeUnit: MexcOrderSizeUnit;
+    leverage: number;
+    marginMode: MexcMarginMode;
+  }
+): void {
+  if (!ownerHash || !activeEncKey) return;
+  const idx = cachedRecords.findIndex((r) => r.ownerHash === ownerHash);
+  const next: MexcCredentialRecord = {
+    ownerHash,
+    apiKeyEnc: encryptSecret(params.apiKey, activeEncKey),
+    apiSecretEnc: encryptSecret(params.apiSecret, activeEncKey),
+    apiKeyMasked: maskApiKey(params.apiKey),
+    marketMode: params.marketMode === 'futures' ? 'futures' : 'spot',
+    orderSizeUnit: params.orderSizeUnit === 'base' ? 'base' : 'usdt',
+    leverage: Math.max(1, Math.min(125, Math.round(params.leverage || 10))),
+    marginMode: params.marginMode === 'cross' ? 'cross' : 'isolated',
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) cachedRecords[idx] = next;
+  else cachedRecords.push(next);
+  livePositionsCache.delete(ownerHash);
+  persistStoreToDisk();
 }
 
 function stripPerpSuffix(raw: string): string {
@@ -913,6 +991,8 @@ async function fetchMexcOpenFuturesPosition(
   holdVol: number;
   positionId?: number;
   openType?: 1 | 2;
+  entryPrice?: number;
+  leverage?: number;
 }> {
   const res = await callMexcFuturesPrivate('GET', '/api/v1/private/position/open_positions', apiKey, apiSecret, {
     symbol: futuresSymbol,
@@ -926,6 +1006,9 @@ async function fetchMexcOpenFuturesPosition(
     holdVol?: number;
     positionId?: number;
     openType?: number;
+    holdAvgPrice?: number;
+    openAvgPrice?: number;
+    leverage?: number;
   }>;
   const match = list.find(
     (p) =>
@@ -942,12 +1025,16 @@ async function fetchMexcOpenFuturesPosition(
   }
   const posId = Number(match.positionId);
   const rawOpenType = Number(match.openType);
+  const rawEntry = Number(match.holdAvgPrice ?? match.openAvgPrice ?? 0);
+  const rawLev = Number(match.leverage ?? 0);
   return {
     verified: true,
     found: true,
     holdVol,
     positionId: Number.isFinite(posId) && posId > 0 ? posId : undefined,
     openType: rawOpenType === 1 ? 1 : rawOpenType === 2 ? 2 : undefined,
+    entryPrice: Number.isFinite(rawEntry) && rawEntry > 0 ? rawEntry : undefined,
+    leverage: Number.isFinite(rawLev) && rawLev > 0 ? rawLev : undefined,
   };
 }
 
@@ -1167,7 +1254,23 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
     };
   }
 
-  const creds = getDecryptedCredentials(input.ownerHash);
+  const creds = input.credentialOverride
+    ? {
+        apiKey: input.credentialOverride.apiKey,
+        apiSecret: input.credentialOverride.apiSecret,
+        record: {
+          ownerHash: input.ownerHash,
+          apiKeyEnc: '',
+          apiSecretEnc: '',
+          apiKeyMasked: '',
+          marketMode: input.credentialOverride.marketMode,
+          orderSizeUnit: input.credentialOverride.orderSizeUnit,
+          leverage: input.credentialOverride.leverage,
+          marginMode: input.credentialOverride.marginMode,
+          updatedAt: Date.now(),
+        },
+      }
+    : getDecryptedCredentials(input.ownerHash);
   if (!creds) {
     return {
       ok: false,
@@ -1308,7 +1411,26 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
       };
     }
 
-    const orderId = res.data?.orderId ? String(res.data.orderId) : undefined;
+    const spotData = (res.data && typeof res.data === 'object' ? res.data : {}) as Record<string, unknown>;
+    const orderId = spotData.orderId ? String(spotData.orderId) : undefined;
+    const spotExecQty = Number(spotData.executedQty ?? spotData.origQty ?? 0);
+    const spotCumQuote = Number(spotData.cummulativeQuoteQty ?? 0);
+    const spotRawPx = Number(spotData.price ?? 0);
+    const spotFillPx =
+      Number.isFinite(spotCumQuote) && spotCumQuote > 0 && Number.isFinite(spotExecQty) && spotExecQty > 0
+        ? spotCumQuote / spotExecQty
+        : Number.isFinite(spotRawPx) && spotRawPx > 0
+          ? spotRawPx
+          : targetPrice;
+    const spotHasFill =
+      (Number.isFinite(spotCumQuote) && spotCumQuote > 0 && Number.isFinite(spotExecQty) && spotExecQty > 0) ||
+      (Number.isFinite(spotRawPx) && spotRawPx > 0);
+    const resolvedSpotQty =
+      Number.isFinite(spotExecQty) && spotExecQty > 0
+        ? spotExecQty
+        : spotFillPx > 0
+          ? rawOrderSize / spotFillPx
+          : undefined;
     console.log(
       `[MEXC] Spot order OK symbol=${resolved.spotSymbol} side=${side} type=${params.type} orderId=${orderId || '-'}`
     );
@@ -1316,6 +1438,12 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
       ok: true,
       status: res.httpStatus,
       orderId,
+      executedPrice: spotFillPx > 0 ? spotFillPx : undefined,
+      filledQty: resolvedSpotQty,
+      notionalUsd: resolvedSpotQty && spotFillPx > 0 ? resolvedSpotQty * spotFillPx : undefined,
+      marginUsd: resolvedSpotQty && spotFillPx > 0 ? resolvedSpotQty * spotFillPx : undefined,
+      leverage: 1,
+      priceSource: spotHasFill ? 'exchange_fill' : 'estimated',
       summaryFa: `سفارش MEXC Spot ثبت شد (${resolved.spotSymbol} · ${side} ${params.type}${orderId ? ` · ID: ${orderId}` : ''})`,
     };
   }
@@ -1354,8 +1482,44 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
   let finalVol = vol;
   let positionId: number | undefined;
   let reversedOppositeNote = '';
+  let closedEntryPrice: number | undefined;
+  let closedLeverage: number | undefined;
+  let reversedClose: MexcOrderExecutionResult['reversedClose'];
 
   const formattedPriceNum = Number(formatPriceByDecimals(targetPrice, priceScale));
+
+  const queryMexcFuturesOrderFill = async (ordId: string | undefined): Promise<{
+    avgPrice?: number;
+    dealVol?: number;
+    profit?: number;
+    feeUsd?: number;
+  }> => {
+    if (!ordId) return {};
+    try {
+      const detail = await callMexcFuturesPrivate(
+        'GET',
+        `/api/v1/private/order/get/${encodeURIComponent(ordId)}`,
+        apiKey,
+        apiSecret
+      );
+      if (!detail.ok || !detail.data || typeof detail.data !== 'object') return {};
+      const d = detail.data as Record<string, unknown>;
+      const avgPx = Number(d.dealAvgPrice ?? d.price ?? 0);
+      const dVol = Number(d.dealVol ?? 0);
+      const profit = Number(d.profit);
+      const takerFee = Math.abs(Number(d.takerFee ?? 0));
+      const makerFee = Math.abs(Number(d.makerFee ?? 0));
+      const feeSum = (Number.isFinite(takerFee) ? takerFee : 0) + (Number.isFinite(makerFee) ? makerFee : 0);
+      return {
+        avgPrice: Number.isFinite(avgPx) && avgPx > 0 ? avgPx : undefined,
+        dealVol: Number.isFinite(dVol) && dVol > 0 ? dVol : undefined,
+        profit: Number.isFinite(profit) ? profit : undefined,
+        feeUsd: feeSum > 0 ? feeSum : undefined,
+      };
+    } catch {
+      return {};
+    }
+  };
 
   if (input.isExit) {
     // Sync exact live holdVol & openType from MEXC open_positions so closing leaves zero leftover contracts
@@ -1372,6 +1536,8 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
     if (livePos.found && livePos.holdVol > 0) {
       finalVol = livePos.holdVol;
       positionId = livePos.positionId;
+      closedEntryPrice = livePos.entryPrice;
+      closedLeverage = livePos.leverage;
       if (livePos.openType) openType = livePos.openType;
     }
     if (finalVol < minVol) {
@@ -1394,6 +1560,8 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
       holdVol: 0,
       positionId: undefined as number | undefined,
       openType: undefined as (1 | 2) | undefined,
+      entryPrice: undefined as number | undefined,
+      leverage: undefined as number | undefined,
     }));
     if (oppositePos.found && oppositePos.holdVol > 0) {
       const closeOppositeSide = oppositePositionType === 1 ? 4 : 2;
@@ -1410,6 +1578,24 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
       }).catch(() => null);
       if (closeRes?.ok) {
         reversedOppositeNote = ` (پوزیشن ${oppositePositionType === 1 ? 'Long' : 'Short'} قبلی بسته شد)`;
+        const oppOrderId =
+          typeof closeRes.data === 'string' || typeof closeRes.data === 'number'
+            ? String(closeRes.data)
+            : closeRes.data && typeof closeRes.data === 'object' && 'orderId' in closeRes.data
+              ? String((closeRes.data as { orderId?: string | number }).orderId || '')
+              : undefined;
+        const oppFill = await queryMexcFuturesOrderFill(oppOrderId);
+        const oppQty = (oppFill.dealVol ?? oppositePos.holdVol) * contractSize;
+        reversedClose = {
+          direction: oppositePositionType === 1 ? 'long' : 'short',
+          entryPrice: oppositePos.entryPrice,
+          exitPrice: oppFill.avgPrice ?? targetPrice,
+          quantity: oppQty > 0 ? oppQty : undefined,
+          leverage: oppositePos.leverage ?? leverage,
+          realizedPnlUsd: oppFill.profit,
+          feeUsd: oppFill.feeUsd,
+          priceSource: oppFill.avgPrice ? 'exchange_fill' : 'estimated',
+        };
       }
     }
 
@@ -1465,11 +1651,32 @@ export async function executeMexcOrder(input: MexcOrderExecutionInput): Promise<
   );
 
   livePositionsCache.delete(input.ownerHash);
+  const fillInfo = orderType === 'market' ? await queryMexcFuturesOrderFill(orderId) : {};
+  const executedPrice = fillInfo.avgPrice ?? (orderType === 'limit' ? formattedPriceNum : targetPrice);
+  const filledQty = (fillInfo.dealVol ?? finalVol) * contractSize;
+  const effectiveLev = input.isExit ? (closedLeverage ?? leverage) : leverage;
+  const notionalUsd = filledQty > 0 && executedPrice > 0 ? filledQty * executedPrice : undefined;
+  const marginUsd = notionalUsd && effectiveLev > 0 ? notionalUsd / effectiveLev : undefined;
+  let realizedPnlUsd = fillInfo.profit;
+  if (realizedPnlUsd === undefined && input.isExit && closedEntryPrice && executedPrice > 0 && filledQty > 0) {
+    const dirSign = positionType === 1 ? 1 : -1;
+    realizedPnlUsd = (executedPrice - closedEntryPrice) * filledQty * dirSign;
+  }
+
   const orderTypeLabelFa = orderType === 'limit' ? `لیمیت $${formattedPriceNum}` : 'مارکت';
   return {
     ok: true,
     status: res.httpStatus,
     orderId: orderId || undefined,
+    executedPrice: executedPrice > 0 ? executedPrice : undefined,
+    filledQty: filledQty > 0 ? filledQty : undefined,
+    notionalUsd,
+    marginUsd,
+    leverage: effectiveLev,
+    realizedPnlUsd,
+    feeUsd: fillInfo.feeUsd,
+    priceSource: fillInfo.avgPrice ? 'exchange_fill' : 'estimated',
+    reversedClose,
     summaryFa: `سفارش فیوچرز MEXC ثبت شد (${resolved.futuresSymbol} · ${sideFa} · ${orderTypeLabelFa} · ${leverage}x · ${finalVol} قرارداد${orderId ? ` · ID: ${orderId}` : ''})${reversedOppositeNote}`,
   };
 }

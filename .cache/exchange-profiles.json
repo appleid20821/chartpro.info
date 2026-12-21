@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "prof_mexc_f456b2de8ae6",
+      "ownerHash": "2cdd1a94e8495047be13f0e067466012aa5a90320ff2f473356cfe625b9676e2",
+      "exchange": "mexc",
+      "label": "MEXC اصلی",
+      "isDefault": true,
+      "apiKeyEnc": "666a2d36d69c904c27f35664:de046abcdb99a33678c719b2db9093fd:e5681cfffc7584edf896585c78b90e57",
+      "apiSecretEnc": "83d5ce80275773c77eb301a9:22343b608ac7c594ef9c97232cb0dfc1:5f2a4801ea974ab1d50178d9042937",
+      "apiKeyMasked": "mx0vg••••2222",
+      "marketMode": "futures",
+      "orderSizeUnit": "usdt",
+      "leverage": 5,
+      "marginMode": "cross",
+      "createdAt": 1797847351151,
+      "updatedAt": 1797847351151
+    },
+    {
+      "id": "prof_bingx_c7245284a5fb",
+      "ownerHash": "2cdd1a94e8495047be13f0e067466012aa5a90320ff2f473356cfe625b9676e2",
+      "exchange": "bingx",
+      "label": "BingX اصلی",
+      "isDefault": true,
+      "apiKeyEnc": "203c84e53beedefba1103f41:e8802c14a82037097f5494636ff071ae:a191fa1f26662906651309d402",
+      "apiSecretEnc": "8fa2e5be36b0607d35090ec5:e49c379003a3b72ff8812a043218163a:f8b9d52439d151c95dde1be8d3019d",
+      "apiKeyMasked": "bxTES••••3333",
+      "marketMode": "futures",
+      "orderSizeUnit": "usdt",
+      "leverage": 10,
+      "marginMode": "isolated",
+      "createdAt": 1797847350432,
+      "updatedAt": 1797847350432
+    }
+  ]
+}

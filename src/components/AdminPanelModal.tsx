@@ -109,12 +109,13 @@ import type {
   AdminIranProxyStatus,
   AdminIranProxyTestResult,
 } from '../types/access';
-import { Archive, Bug, Download, Upload, HardDrive, Calendar, Globe, Layers, Rocket } from 'lucide-react';
+import { Archive, Bug, Download, Upload, HardDrive, Calendar, Globe, Layers, Rocket, Tv } from 'lucide-react';
 import { AdminSiteSeoTab } from './AdminSiteSeoTab';
 import { AdminSshDeployTab } from './AdminSshDeployTab';
 import { AdminDebugConsoleTab } from './AdminDebugConsoleTab';
 import { AdminPineCatalogTab } from './AdminPineCatalogTab';
 import { AdminAuthMailSupportTab } from './AdminAuthMailSupportTab';
+import { AdminIptvRecordingsTab } from './AdminIptvRecordingsTab';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -125,7 +126,7 @@ interface AdminPanelModalProps {
   onLoadScript?: (code: string, name: string) => void;
 }
 
-type AdminTab = 'users' | 'authmail' | 'features' | 'catalog' | 'seo' | 'ssh' | 'debug' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup';
+type AdminTab = 'users' | 'authmail' | 'features' | 'catalog' | 'seo' | 'ssh' | 'debug' | 'scripts' | 'apis' | 'wallets' | 'tokengate' | 'admins' | 'backup' | 'iptv';
 
 const FEATURE_TIMED_PRESETS: { id: string; label: string; minutes: number }[] = [
   { id: '60', label: '۱ ساعت', minutes: 60 },
@@ -1706,6 +1707,18 @@ export function AdminPanelModal({
           >
             <Cloud className="w-3.5 h-3.5" />
             پشتیبان‌گیری ابری و آپدیت ({serverBackups.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('iptv')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'iptv'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#172033]'
+            }`}
+          >
+            <Tv className="w-3.5 h-3.5" />
+            ضبط IPTV و سهمیه
           </button>
           <button
             type="button"
@@ -4302,6 +4315,15 @@ export function AdminPanelModal({
           {/* TAB: LINUX SSH AUTO-DEPLOY */}
           {activeTab === 'ssh' && (
             <AdminSshDeployTab onError={setError} onNotice={setNotice} />
+          )}
+
+          {/* TAB: IPTV RECORDING QUOTAS & ARCHIVE */}
+          {activeTab === 'iptv' && (
+            <AdminIptvRecordingsTab
+              knownUserEmails={(data?.users ?? []).map((u) => u.email)}
+              onError={setError}
+              onNotice={setNotice}
+            />
           )}
 
           {/* TAB: LIVE DEBUG CONSOLE */}

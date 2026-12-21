@@ -18,12 +18,15 @@ import {
   normalizeEntryCandleFilterLogic,
   sanitizeEntryCandleFilterRules,
 } from '../lib/entryCandleFilter.ts';
+import { normalizeEntryFilters } from '../lib/entryFilters.ts';
 import {
   deliverAlertNotifications,
   getClientIp,
   TELEGRAM_CHAT_ID_REGEX,
   TELEGRAM_TOKEN_REGEX,
   validatePublicWebhookUrl,
+  type AlertDeliveryResult,
+  type AlertExchangeTargetInput,
 } from './alertDispatch.ts';
 import { getApiSecret } from './apiRegistry.ts';
 import { getLBankAccountTradingConfig, hasLBankCredentials } from './lbankApi.ts';
@@ -31,6 +34,10 @@ import { getMexcAccountTradingConfig, hasMexcCredentials } from './mexcApi.ts';
 import { getTabdealAccountTradingConfig, hasTabdealCredentials } from './tabdealApi.ts';
 import { getBingxAccountTradingConfig, hasBingxCredentials } from './bingxApi.ts';
 import { getHyperliquidAccountTradingConfig, hasHyperliquidCredentials } from './hyperliquidApi.ts';
+import {
+  getDecryptedExchangeProfile,
+  isValidDirectExchangeId,
+} from './exchangeProfilesStore.ts';
 import {
   clampLimitOffsetPct,
   clampSignedLimitOffset,
@@ -46,7 +53,10 @@ import {
 const POLL_INTERVAL_MS = 2_500;
 const MAX_ALERTS_PER_OWNER = 25;
 const MAX_GLOBAL_ALERTS = 300;
-const MAX_EVENTS_PER_OWNER = 40;
+const MAX_EVENTS_PER_OWNER = 250;
+const MAX_TRADES_PER_OWNER = 150;
+const MAX_GLOBAL_TRADES = 1500;
+const MAX_CHART_SNAPSHOT_BYTES = 220_000;
 const MUTATION_WINDOW_MS = 60_000;
 const MUTATION_MAX_PER_MIN = 45;
 
@@ -150,6 +160,10 @@ interface StoredServerAlert {
   exchangeTslSellLimitOffset?: number;
   exchangeLimitOffsetPct?: number;
   exchangeTemplate?: string;
+  // Simultaneous multi-API exchange targets on a single alert
+  exchangeTargets?: AlertExchangeTargetInput[];
+  // Temporary chart + strategy snapshot saved alongside the alert (deleted with the alert)
+  chartSnapshot?: Record<string, unknown>;
   // Compound profit tracking (starts from alert creation)
   compoundEnabled?: boolean;
   compoundInitialSize?: number;
@@ -166,6 +180,45 @@ interface StoredServerAlert {
     leverage: number;
     openedAt: number;
   };
+  // Site-vs-Exchange trade tracking for 24/7 trade history comparison (active for ALL alerts)
+  openAlertTrade?: {
+    direction: 'long' | 'short';
+    openedAt: number;
+    siteEntryPrice: number;
+    exchangeEntryPrice?: number;
+    priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+    quantity: number;
+    marginUsd: number;
+    leverage: number;
+    exchange: string;
+    executionMode: string;
+    marketMode: 'spot' | 'futures';
+    entryOrderId?: string;
+    entryFeeUsd?: number;
+    apiProfileId?: string;
+    apiProfileName?: string;
+  };
+  // Per-API open trade states when alert fans out to multiple named APIs simultaneously
+  openAlertTrades?: Record<
+    string,
+    {
+      direction: 'long' | 'short';
+      openedAt: number;
+      siteEntryPrice: number;
+      exchangeEntryPrice?: number;
+      priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+      quantity: number;
+      marginUsd: number;
+      leverage: number;
+      exchange: string;
+      executionMode: string;
+      marketMode: 'spot' | 'futures';
+      entryOrderId?: string;
+      entryFeeUsd?: number;
+      apiProfileId?: string;
+      apiProfileName?: string;
+    }
+  >;
   createdAt: number;
   lastTriggeredAt?: number;
   lastTriggeredBarTime?: number;
@@ -190,12 +243,70 @@ interface StoredServerEvent {
   message: string;
   triggeredAt: number;
   deliverySummary?: string;
+  signalAction?: 'buy' | 'sell';
+  isExit?: boolean;
+  exitReason?: string;
+  apiDeliveries?: Array<{
+    profileId?: string;
+    exchange: string;
+    label: string;
+    ok: boolean;
+    executedPrice?: number;
+    orderId?: string;
+    summaryFa?: string;
+    error?: string;
+  }>;
+}
+
+export interface StoredServerTradeHistory {
+  id: string;
+  ownerHash: string;
+  pairLabel: string;
+  symbol: string;
+  exchange: string;
+  executionMode: string;
+  marketMode: 'spot' | 'futures';
+  side: 'long' | 'short';
+  leverage: number;
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  marginUsd?: number;
+  realizedPnlUsd: number;
+  realizedRoiPct: number;
+  openedAt: number;
+  closedAt: number;
+  closeReason: 'manual' | 'liquidation' | 'reverse' | 'alert_exit' | 'exchange_sync';
+  source: 'server_alert' | 'manual' | 'exchange_sync';
+  alertId?: string;
+  alertName?: string;
+  apiProfileId?: string;
+  apiProfileName?: string;
+  exitReason?: string;
+  orderId?: string;
+  siteEntryPrice?: number;
+  siteExitPrice?: number;
+  sitePnlUsd?: number;
+  siteRoiPct?: number;
+  exchangeEntryPrice?: number;
+  exchangeExitPrice?: number;
+  exchangePnlUsd?: number;
+  exchangeRoiPct?: number;
+  entryDiffUsd?: number;
+  entryDiffPct?: number;
+  exitDiffUsd?: number;
+  exitDiffPct?: number;
+  pnlDiffUsd?: number;
+  roiDiffPct?: number;
+  feeUsd?: number;
+  priceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
 }
 
 interface AlertStoreFile {
   version: 1;
   alerts: StoredServerAlert[];
   events: StoredServerEvent[];
+  tradeHistory?: StoredServerTradeHistory[];
 }
 
 const mutationRateBuckets = new Map<string, number[]>();
@@ -364,7 +475,7 @@ function computeCompoundSettlement(
   const roundTripFeeOnMargin = ((commPct * 2) / 100) * leverage;
   const netReturnOnMargin = Math.max(-0.95, rawReturn * leverage - roundTripFeeOnMargin);
   const pnlUsd = Math.round(pos.marginUsd * netReturnOnMargin * 10000) / 10000;
-  const reinvestRatio = Math.max(10, Math.min(100, Math.round(alert.compoundReinvestPct ?? 100))) / 100;
+  const reinvestRatio = Math.max(1, Math.min(100, Math.round(alert.compoundReinvestPct ?? 100))) / 100;
   const deltaToCapital = pnlUsd >= 0 ? pnlUsd * reinvestRatio : pnlUsd;
   const initial = alert.compoundInitialSize ?? pos.marginUsd;
   const minFloor = Math.max(0.25, Math.min(1, initial * 0.1));
@@ -418,6 +529,7 @@ function sanitizePineBacktestSettings(
     positionSizePct: clampNum(src.positionSizePct, 1, 100, 100),
     positionSizeUsd: clampNum(src.positionSizeUsd, 0.5, 100_000_000, 1000),
     compoundProfit: typeof src.compoundProfit === 'boolean' ? src.compoundProfit : true,
+    compoundProfitPct: Math.round(clampNum(src.compoundProfitPct, 1, 100, 100)),
     liquidationEnabled: Boolean(src.liquidationEnabled),
     leverage: Math.round(clampNum(src.leverage, 1, 125, 10)),
     marginMode: src.marginMode === 'cross' ? 'cross' : 'isolated',
@@ -459,6 +571,7 @@ function sanitizePineBacktestSettings(
       maxEntryCandleDirection: src.maxEntryCandleDirection,
     }),
     entryCandleFilterLogic: normalizeEntryCandleFilterLogic(src.entryCandleFilterLogic),
+    entryFilters: normalizeEntryFilters(src.entryFilters),
   };
 }
 
@@ -567,17 +680,20 @@ export function registerAlertEngine(
 
   let alerts: StoredServerAlert[] = [];
   let events: StoredServerEvent[] = [];
+  let tradeHistory: StoredServerTradeHistory[] = [];
 
-  // Load persisted server alerts on startup (survives restarts!)
+  // Load persisted server alerts & trade history on startup (survives restarts!)
   try {
     if (fs.existsSync(storePath)) {
       const raw = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Partial<AlertStoreFile>;
       if (Array.isArray(raw.alerts)) alerts = raw.alerts.slice(0, MAX_GLOBAL_ALERTS);
       if (Array.isArray(raw.events)) events = raw.events.slice(0, 600);
+      if (Array.isArray(raw.tradeHistory)) tradeHistory = raw.tradeHistory.slice(0, MAX_GLOBAL_TRADES);
     }
   } catch {
     alerts = [];
     events = [];
+    tradeHistory = [];
   }
 
   const persistStore = () => {
@@ -586,11 +702,56 @@ export function registerAlertEngine(
         version: 1,
         alerts: alerts.slice(0, MAX_GLOBAL_ALERTS),
         events: events.slice(0, 600),
+        tradeHistory: tradeHistory.slice(0, MAX_GLOBAL_TRADES),
       };
       writeJsonAtomic(storePath, payload);
     } catch {
       // ignore disk errors
     }
+  };
+
+  const appendTradeHistoryRecord = (rec: StoredServerTradeHistory) => {
+    const existingIdx = tradeHistory.findIndex((t) => t.id === rec.id && t.ownerHash === rec.ownerHash);
+    if (existingIdx >= 0) {
+      tradeHistory[existingIdx] = rec;
+    } else {
+      tradeHistory.unshift(rec);
+    }
+    const perOwner = new Map<string, number>();
+    tradeHistory = tradeHistory
+      .filter((t) => {
+        const c = (perOwner.get(t.ownerHash) ?? 0) + 1;
+        perOwner.set(t.ownerHash, c);
+        return c <= MAX_TRADES_PER_OWNER;
+      })
+      .slice(0, MAX_GLOBAL_TRADES);
+  };
+
+  const resolveAlertExchangeInfo = (
+    alert: StoredServerAlert
+  ): { exchange: string; executionMode: string; marketMode: 'spot' | 'futures' } => {
+    if (!alert.channels.exchange) {
+      return { exchange: 'paper', executionMode: 'paper', marketMode: 'futures' };
+    }
+    const preset = alert.exchangePresetId || 'okx';
+    if (preset === 'mexc') {
+      const cfg = getMexcAccountTradingConfig(alert.ownerHash);
+      return { exchange: 'mexc', executionMode: 'mexc_live', marketMode: cfg?.marketMode ?? 'futures' };
+    }
+    if (preset === 'lbank') {
+      const cfg = getLBankAccountTradingConfig(alert.ownerHash);
+      return { exchange: 'lbank', executionMode: 'lbank_live', marketMode: cfg?.marketMode ?? 'futures' };
+    }
+    if (preset === 'tabdeal') {
+      return { exchange: 'tabdeal', executionMode: 'tabdeal_live', marketMode: 'futures' };
+    }
+    if (preset === 'bingx') {
+      return { exchange: 'bingx', executionMode: 'bingx_live', marketMode: 'futures' };
+    }
+    if (preset === 'hyperliquid') {
+      return { exchange: 'hyperliquid', executionMode: 'hyperliquid_live', marketMode: 'futures' };
+    }
+    return { exchange: preset, executionMode: 'webhook_live', marketMode: 'futures' };
   };
 
   // Candle cache to avoid hammering exchanges on multi-alert ticks
@@ -713,6 +874,7 @@ export function registerAlertEngine(
 
     let deliverySummary = 'ثبت در سرور ۲۴/۷';
     let exchangeDeliveredOk = !alert.channels.exchange;
+    let lastDelivery: AlertDeliveryResult | null = null;
     if (alert.channels.telegram || alert.channels.webhook || alert.channels.exchange) {
       const delivery = await deliverAlertNotifications({
         ownerHash: alert.ownerHash,
@@ -772,7 +934,12 @@ export function registerAlertEngine(
               customTemplate: alert.exchangeTemplate,
             }
           : { enabled: false },
+        exchangeTargets:
+          alert.channels.exchange && Array.isArray(alert.exchangeTargets) && alert.exchangeTargets.length > 0
+            ? alert.exchangeTargets
+            : undefined,
       });
+      lastDelivery = delivery;
 
       const parts: string[] = ['سرور ۲۴/۷'];
       if (alert.channels.telegram) {
@@ -796,6 +963,402 @@ export function registerAlertEngine(
         );
       }
       deliverySummary = parts.join(' · ');
+    }
+
+    // Record 24/7 Alert vs Exchange executed trade history (works for ALL alerts, with or without compound)
+    const alertDisplayName =
+      alert.pineName ||
+      (alert.oscillatorId ? `اسیلاتور ${alert.oscillatorId.toUpperCase()}` : alert.kind === 'volume' ? 'هشدار حجم' : 'هشدار قیمت');
+    const exInfo = resolveAlertExchangeInfo(alert);
+    const hasExchangeExec = alert.channels.exchange && Boolean(lastDelivery?.exchange?.ok);
+
+    const recordClosedOpenAlertTrade = (
+      openTrade: NonNullable<StoredServerAlert['openAlertTrade']>,
+      opts: {
+        siteExitPrice: number;
+        closeReason: 'alert_exit' | 'reverse';
+        exitReason?: string;
+        exEntryOverride?: number;
+        exExitPrice?: number;
+        exQty?: number;
+        exPnlUsd?: number;
+        exFeeUsd?: number;
+        exPriceSource?: 'exchange_fill' | 'exchange_position' | 'estimated';
+        orderId?: string;
+        hasExchangeClose: boolean;
+      }
+    ) => {
+      const dir = openTrade.direction;
+      const siteEntry = openTrade.siteEntryPrice;
+      const siteExit = opts.siteExitPrice;
+      if (!Number.isFinite(siteEntry) || siteEntry <= 0 || !Number.isFinite(siteExit) || siteExit <= 0) return;
+      const lev = Math.max(1, openTrade.leverage || 1);
+      const marginUsd = openTrade.marginUsd > 0 ? openTrade.marginUsd : 10;
+      const siteQty = openTrade.quantity > 0 ? openTrade.quantity : (marginUsd * lev) / siteEntry;
+      const sitePnlUsd = (dir === 'long' ? siteExit - siteEntry : siteEntry - siteExit) * siteQty;
+      const siteRoiPct = marginUsd > 0 ? (sitePnlUsd / marginUsd) * 100 : 0;
+
+      const isRealExchange = openTrade.executionMode !== 'paper' && opts.hasExchangeClose;
+      const exEntry = isRealExchange
+        ? (opts.exEntryOverride && opts.exEntryOverride > 0
+            ? opts.exEntryOverride
+            : openTrade.exchangeEntryPrice && openTrade.exchangeEntryPrice > 0
+              ? openTrade.exchangeEntryPrice
+              : siteEntry)
+        : undefined;
+      const exExit = isRealExchange
+        ? (opts.exExitPrice && opts.exExitPrice > 0 ? opts.exExitPrice : siteExit)
+        : undefined;
+      const exQty = isRealExchange ? (opts.exQty && opts.exQty > 0 ? opts.exQty : siteQty) : siteQty;
+      const totalFee =
+        ((openTrade.entryFeeUsd ?? 0) + (opts.exFeeUsd ?? 0)) > 0
+          ? (openTrade.entryFeeUsd ?? 0) + (opts.exFeeUsd ?? 0)
+          : undefined;
+      const exPnlUsd = isRealExchange
+        ? (opts.exPnlUsd !== undefined && Number.isFinite(opts.exPnlUsd)
+            ? opts.exPnlUsd
+            : exEntry && exExit
+              ? (dir === 'long' ? exExit - exEntry : exEntry - exExit) * exQty - (totalFee ?? 0)
+              : sitePnlUsd)
+        : undefined;
+      const exMargin =
+        isRealExchange && exEntry && exQty > 0 ? (exQty * exEntry) / lev : marginUsd;
+      const exRoiPct = isRealExchange && exPnlUsd !== undefined && exMargin > 0 ? (exPnlUsd / exMargin) * 100 : undefined;
+
+      const entryDiffUsd = isRealExchange && exEntry !== undefined ? exEntry - siteEntry : undefined;
+      const entryDiffPct = isRealExchange && entryDiffUsd !== undefined && siteEntry > 0 ? (entryDiffUsd / siteEntry) * 100 : undefined;
+      const exitDiffUsd = isRealExchange && exExit !== undefined ? exExit - siteExit : undefined;
+      const exitDiffPct = isRealExchange && exitDiffUsd !== undefined && siteExit > 0 ? (exitDiffUsd / siteExit) * 100 : undefined;
+      const pnlDiffUsd = isRealExchange && exPnlUsd !== undefined ? exPnlUsd - sitePnlUsd : undefined;
+      const roiDiffPct = isRealExchange && exRoiPct !== undefined ? exRoiPct - siteRoiPct : undefined;
+
+      appendTradeHistoryRecord({
+        id: `sth_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        ownerHash: alert.ownerHash,
+        pairLabel: alert.pairLabel,
+        symbol: alert.symbol,
+        exchange: openTrade.exchange,
+        executionMode: openTrade.executionMode,
+        marketMode: openTrade.marketMode,
+        side: dir,
+        leverage: lev,
+        entryPrice: exEntry ?? siteEntry,
+        exitPrice: exExit ?? siteExit,
+        quantity: exQty,
+        marginUsd: exMargin,
+        realizedPnlUsd: exPnlUsd ?? sitePnlUsd,
+        realizedRoiPct: exRoiPct ?? siteRoiPct,
+        openedAt: openTrade.openedAt,
+        closedAt: now,
+        closeReason: opts.closeReason,
+        source: 'server_alert',
+        alertId: alert.id,
+        alertName: alertDisplayName,
+        apiProfileId: openTrade.apiProfileId,
+        apiProfileName: openTrade.apiProfileName,
+        exitReason: opts.exitReason,
+        orderId: opts.orderId ?? openTrade.entryOrderId,
+        siteEntryPrice: siteEntry,
+        siteExitPrice: siteExit,
+        sitePnlUsd,
+        siteRoiPct,
+        exchangeEntryPrice: exEntry,
+        exchangeExitPrice: exExit,
+        exchangePnlUsd: exPnlUsd,
+        exchangeRoiPct: exRoiPct,
+        entryDiffUsd,
+        entryDiffPct,
+        exitDiffUsd,
+        exitDiffPct,
+        pnlDiffUsd,
+        roiDiffPct,
+        feeUsd: totalFee,
+        priceSource: opts.exPriceSource ?? openTrade.priceSource,
+      });
+    };
+
+    const multiExecResults =
+      alert.channels.exchange && Array.isArray(lastDelivery?.exchangeResults) && lastDelivery!.exchangeResults!.length > 0
+        ? lastDelivery!.exchangeResults!
+        : null;
+
+    if (multiExecResults) {
+      if (!alert.openAlertTrades) alert.openAlertTrades = {};
+      for (const item of multiExecResults) {
+        const key = item.profileId || item.exchange;
+        const execMode =
+          item.exchange === 'mexc' ||
+          item.exchange === 'tabdeal' ||
+          item.exchange === 'bingx' ||
+          item.exchange === 'hyperliquid' ||
+          item.exchange === 'lbank'
+            ? `${item.exchange}_live`
+            : 'webhook_live';
+        const mktMode: 'spot' | 'futures' = item.marketMode === 'spot' ? 'spot' : 'futures';
+        const openForKey = alert.openAlertTrades[key];
+
+        if (meta?.isExit) {
+          if (openForKey) {
+            recordClosedOpenAlertTrade(openForKey, {
+              siteExitPrice: triggeredPrice,
+              closeReason: 'alert_exit',
+              exitReason: meta.exitReason,
+              exExitPrice: item.executedPrice,
+              exQty: item.filledQty,
+              exPnlUsd: item.realizedPnlUsd,
+              exFeeUsd: item.feeUsd,
+              exPriceSource: item.priceSource,
+              orderId: item.orderId,
+              hasExchangeClose: Boolean(item.ok),
+            });
+            delete alert.openAlertTrades[key];
+          } else if (item.ok) {
+            const dir: 'long' | 'short' =
+              meta.closedDirection ?? (signalAction === 'buy' ? 'short' : 'long');
+            const exitPx = item.executedPrice ?? triggeredPrice;
+            const qty = item.filledQty ?? 0;
+            const lev = item.leverage ?? resolveEffectiveAlertLeverage(alert);
+            const marginUsd =
+              item.marginUsd ??
+              (qty > 0 && exitPx > 0 ? (qty * exitPx) / Math.max(1, lev) : parsePositiveOrderSize(effectiveOrderSize, 10));
+            const pnl = item.realizedPnlUsd ?? 0;
+            const roi = marginUsd > 0 ? (pnl / marginUsd) * 100 : 0;
+            appendTradeHistoryRecord({
+              id: `sth_${now}_${Math.random().toString(36).slice(2, 7)}`,
+              ownerHash: alert.ownerHash,
+              pairLabel: alert.pairLabel,
+              symbol: alert.symbol,
+              exchange: item.exchange,
+              executionMode: execMode,
+              marketMode: mktMode,
+              side: dir,
+              leverage: lev,
+              entryPrice: exitPx,
+              exitPrice: exitPx,
+              quantity: qty,
+              marginUsd,
+              realizedPnlUsd: pnl,
+              realizedRoiPct: roi,
+              openedAt: now,
+              closedAt: now,
+              closeReason: 'alert_exit',
+              source: 'server_alert',
+              alertId: alert.id,
+              alertName: alertDisplayName,
+              apiProfileId: item.profileId,
+              apiProfileName: item.profileName || item.preset,
+              exitReason: meta.exitReason,
+              orderId: item.orderId,
+              siteExitPrice: triggeredPrice,
+              exchangeExitPrice: exitPx,
+              exchangePnlUsd: item.realizedPnlUsd,
+              exchangeRoiPct: item.realizedPnlUsd !== undefined ? roi : undefined,
+              exitDiffUsd: exitPx - triggeredPrice,
+              exitDiffPct: triggeredPrice > 0 ? ((exitPx - triggeredPrice) / triggeredPrice) * 100 : 0,
+              feeUsd: item.feeUsd,
+              priceSource: item.priceSource,
+            });
+          }
+        } else if (signalAction === 'buy' || signalAction === 'sell') {
+          const nextDir: 'long' | 'short' = signalAction === 'sell' ? 'short' : 'long';
+          const rev = item.reversedClose;
+          if (openForKey && openForKey.direction !== nextDir) {
+            recordClosedOpenAlertTrade(openForKey, {
+              siteExitPrice: triggeredPrice,
+              closeReason: 'reverse',
+              exitReason: 'معکوس سیگنال',
+              exEntryOverride: rev?.entryPrice,
+              exExitPrice: rev?.exitPrice ?? item.executedPrice,
+              exQty: rev?.quantity,
+              exPnlUsd: rev?.realizedPnlUsd,
+              exFeeUsd: rev?.feeUsd,
+              exPriceSource: rev?.priceSource ?? item.priceSource,
+              orderId: item.orderId,
+              hasExchangeClose: Boolean(item.ok),
+            });
+            delete alert.openAlertTrades[key];
+          }
+          if (!alert.openAlertTrades[key] && item.ok) {
+            const effLev = item.leverage ?? resolveEffectiveAlertLeverage(alert);
+            const plannedMargin = parsePositiveOrderSize(effectiveOrderSize, 10);
+            const openMargin = item.marginUsd ?? plannedMargin;
+            const openExPx = item.executedPrice;
+            const openQty =
+              item.filledQty ??
+              (triggeredPrice > 0 ? (openMargin * Math.max(1, effLev)) / (openExPx ?? triggeredPrice) : 0);
+            alert.openAlertTrades[key] = {
+              direction: nextDir,
+              openedAt: now,
+              siteEntryPrice: triggeredPrice,
+              exchangeEntryPrice: openExPx,
+              priceSource: item.priceSource,
+              quantity: openQty,
+              marginUsd: openMargin,
+              leverage: effLev,
+              exchange: item.exchange,
+              executionMode: execMode,
+              marketMode: mktMode,
+              entryOrderId: item.orderId,
+              entryFeeUsd: item.feeUsd,
+              apiProfileId: item.profileId,
+              apiProfileName: item.profileName || item.preset,
+            };
+          }
+        }
+      }
+    } else if (meta?.isExit) {
+      if (alert.openAlertTrade) {
+        recordClosedOpenAlertTrade(alert.openAlertTrade, {
+          siteExitPrice: triggeredPrice,
+          closeReason: 'alert_exit',
+          exitReason: meta.exitReason,
+          exExitPrice: lastDelivery?.exchange?.executedPrice,
+          exQty: lastDelivery?.exchange?.filledQty,
+          exPnlUsd: lastDelivery?.exchange?.realizedPnlUsd,
+          exFeeUsd: lastDelivery?.exchange?.feeUsd,
+          exPriceSource: lastDelivery?.exchange?.priceSource,
+          orderId: lastDelivery?.exchange?.orderId,
+          hasExchangeClose: Boolean(hasExchangeExec),
+        });
+        alert.openAlertTrade = undefined;
+      } else if (hasExchangeExec && lastDelivery?.exchange) {
+        // Exit fired for a position opened before tracking began — still log exchange execution!
+        const dir: 'long' | 'short' =
+          meta.closedDirection ?? (signalAction === 'buy' ? 'short' : 'long');
+        const ex = lastDelivery.exchange;
+        const exitPx = ex.executedPrice ?? triggeredPrice;
+        const qty = ex.filledQty ?? 0;
+        const lev = ex.leverage ?? resolveEffectiveAlertLeverage(alert);
+        const marginUsd = ex.marginUsd ?? (qty > 0 && exitPx > 0 ? (qty * exitPx) / Math.max(1, lev) : parsePositiveOrderSize(effectiveOrderSize, 10));
+        const pnl = ex.realizedPnlUsd ?? 0;
+        const roi = marginUsd > 0 ? (pnl / marginUsd) * 100 : 0;
+        appendTradeHistoryRecord({
+          id: `sth_${now}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerHash: alert.ownerHash,
+          pairLabel: alert.pairLabel,
+          symbol: alert.symbol,
+          exchange: exInfo.exchange,
+          executionMode: exInfo.executionMode,
+          marketMode: exInfo.marketMode,
+          side: dir,
+          leverage: lev,
+          entryPrice: exitPx,
+          exitPrice: exitPx,
+          quantity: qty,
+          marginUsd,
+          realizedPnlUsd: pnl,
+          realizedRoiPct: roi,
+          openedAt: now,
+          closedAt: now,
+          closeReason: 'alert_exit',
+          source: 'server_alert',
+          alertId: alert.id,
+          alertName: alertDisplayName,
+          apiProfileId: ex.profileId,
+          apiProfileName: ex.profileName || ex.preset,
+          exitReason: meta.exitReason,
+          orderId: ex.orderId,
+          siteExitPrice: triggeredPrice,
+          exchangeExitPrice: exitPx,
+          exchangePnlUsd: ex.realizedPnlUsd,
+          exchangeRoiPct: ex.realizedPnlUsd !== undefined ? roi : undefined,
+          exitDiffUsd: exitPx - triggeredPrice,
+          exitDiffPct: triggeredPrice > 0 ? ((exitPx - triggeredPrice) / triggeredPrice) * 100 : 0,
+          feeUsd: ex.feeUsd,
+          priceSource: ex.priceSource,
+        });
+      }
+    } else if (signalAction === 'buy' || signalAction === 'sell') {
+      const nextDir: 'long' | 'short' = signalAction === 'sell' ? 'short' : 'long';
+      const rev = lastDelivery?.exchange?.reversedClose;
+      if (alert.openAlertTrade && alert.openAlertTrade.direction !== nextDir) {
+        recordClosedOpenAlertTrade(alert.openAlertTrade, {
+          siteExitPrice: triggeredPrice,
+          closeReason: 'reverse',
+          exitReason: 'معکوس سیگنال',
+          exEntryOverride: rev?.entryPrice,
+          exExitPrice: rev?.exitPrice ?? lastDelivery?.exchange?.executedPrice,
+          exQty: rev?.quantity,
+          exPnlUsd: rev?.realizedPnlUsd,
+          exFeeUsd: rev?.feeUsd,
+          exPriceSource: rev?.priceSource ?? lastDelivery?.exchange?.priceSource,
+          orderId: lastDelivery?.exchange?.orderId,
+          hasExchangeClose: Boolean(hasExchangeExec),
+        });
+        alert.openAlertTrade = undefined;
+      } else if (!alert.openAlertTrade && rev && hasExchangeExec && rev.entryPrice && rev.exitPrice) {
+        // Opposite position on exchange was closed by reversal even without prior openAlertTrade
+        const revLev = rev.leverage ?? resolveEffectiveAlertLeverage(alert);
+        const revQty = rev.quantity ?? 0;
+        const revMargin = revQty > 0 && rev.entryPrice > 0 ? (revQty * rev.entryPrice) / Math.max(1, revLev) : 10;
+        const revPnl =
+          rev.realizedPnlUsd !== undefined
+            ? rev.realizedPnlUsd
+            : (rev.direction === 'long' ? rev.exitPrice - rev.entryPrice : rev.entryPrice - rev.exitPrice) * revQty;
+        const revRoi = revMargin > 0 ? (revPnl / revMargin) * 100 : 0;
+        appendTradeHistoryRecord({
+          id: `sth_${now}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerHash: alert.ownerHash,
+          pairLabel: alert.pairLabel,
+          symbol: alert.symbol,
+          exchange: exInfo.exchange,
+          executionMode: exInfo.executionMode,
+          marketMode: exInfo.marketMode,
+          side: rev.direction,
+          leverage: revLev,
+          entryPrice: rev.entryPrice,
+          exitPrice: rev.exitPrice,
+          quantity: revQty,
+          marginUsd: revMargin,
+          realizedPnlUsd: revPnl,
+          realizedRoiPct: revRoi,
+          openedAt: now,
+          closedAt: now,
+          closeReason: 'reverse',
+          source: 'server_alert',
+          alertId: alert.id,
+          alertName: alertDisplayName,
+          apiProfileId: lastDelivery?.exchange?.profileId,
+          apiProfileName: lastDelivery?.exchange?.profileName || lastDelivery?.exchange?.preset,
+          exitReason: 'معکوس سیگنال',
+          siteExitPrice: triggeredPrice,
+          exchangeEntryPrice: rev.entryPrice,
+          exchangeExitPrice: rev.exitPrice,
+          exchangePnlUsd: revPnl,
+          exchangeRoiPct: revRoi,
+          exitDiffUsd: rev.exitPrice - triggeredPrice,
+          exitDiffPct: triggeredPrice > 0 ? ((rev.exitPrice - triggeredPrice) / triggeredPrice) * 100 : 0,
+          feeUsd: rev.feeUsd,
+          priceSource: rev.priceSource,
+        });
+      }
+
+      if (!alert.openAlertTrade && (exchangeDeliveredOk || !alert.channels.exchange)) {
+        const effLev = lastDelivery?.exchange?.leverage ?? resolveEffectiveAlertLeverage(alert);
+        const plannedMargin = parsePositiveOrderSize(effectiveOrderSize, 10);
+        const openMargin = lastDelivery?.exchange?.marginUsd ?? plannedMargin;
+        const openExPx = hasExchangeExec ? lastDelivery?.exchange?.executedPrice : undefined;
+        const openQty =
+          lastDelivery?.exchange?.filledQty ??
+          (triggeredPrice > 0 ? (openMargin * Math.max(1, effLev)) / (openExPx ?? triggeredPrice) : 0);
+        alert.openAlertTrade = {
+          direction: nextDir,
+          openedAt: now,
+          siteEntryPrice: triggeredPrice,
+          exchangeEntryPrice: openExPx,
+          priceSource: hasExchangeExec ? lastDelivery?.exchange?.priceSource : undefined,
+          quantity: openQty,
+          marginUsd: openMargin,
+          leverage: effLev,
+          exchange: exInfo.exchange,
+          executionMode: exInfo.executionMode,
+          marketMode: exInfo.marketMode,
+          entryOrderId: lastDelivery?.exchange?.orderId,
+          entryFeeUsd: lastDelivery?.exchange?.feeUsd,
+          apiProfileId: lastDelivery?.exchange?.profileId,
+          apiProfileName: lastDelivery?.exchange?.profileName || lastDelivery?.exchange?.preset,
+        };
+      }
     }
 
     // Commit compound state transition after successful execution (or immediately when tracking without exchange)
@@ -831,6 +1394,33 @@ export function registerAlertEngine(
 
     alert.lastDeliverySummary = deliverySummary;
 
+    const apiDeliveries =
+      Array.isArray(lastDelivery?.exchangeResults) && lastDelivery!.exchangeResults!.length > 0
+        ? lastDelivery!.exchangeResults!.map((r) => ({
+            profileId: r.profileId,
+            exchange: r.exchange,
+            label: r.profileName || r.preset || r.exchange.toUpperCase(),
+            ok: r.ok,
+            executedPrice: r.executedPrice,
+            orderId: r.orderId,
+            summaryFa: r.summaryFa?.slice(0, 140),
+            error: r.error?.slice(0, 160),
+          }))
+        : alert.channels.exchange && lastDelivery?.exchange
+          ? [
+              {
+                profileId: lastDelivery.exchange.profileId,
+                exchange: alert.exchangePresetId || 'exchange',
+                label: lastDelivery.exchange.profileName || lastDelivery.exchange.preset || alert.exchangePresetId?.toUpperCase() || 'صرافی',
+                ok: lastDelivery.exchange.ok,
+                executedPrice: lastDelivery.exchange.executedPrice,
+                orderId: lastDelivery.exchange.orderId,
+                summaryFa: lastDelivery.exchange.summaryFa?.slice(0, 140),
+                error: lastDelivery.exchange.error?.slice(0, 160),
+              },
+            ]
+          : undefined;
+
     const evt: StoredServerEvent = {
       id: `sevt_${now}_${Math.random().toString(36).slice(2, 7)}`,
       ownerHash: alert.ownerHash,
@@ -844,6 +1434,10 @@ export function registerAlertEngine(
       message: alert.message,
       triggeredAt: now,
       deliverySummary,
+      signalAction,
+      isExit: meta?.isExit,
+      exitReason: meta?.exitReason,
+      apiDeliveries,
     };
 
     events.unshift(evt);
@@ -1353,7 +1947,8 @@ export function registerAlertEngine(
         hasWebhook: Boolean(a.channels.webhook && a.webhookUrl),
         hasExchange: Boolean(
           a.channels.exchange &&
-            (a.exchangeWebhookUrl ||
+            ((Array.isArray(a.exchangeTargets) && a.exchangeTargets.length > 0) ||
+              a.exchangeWebhookUrl ||
               a.exchangePresetId === 'lbank' ||
               a.exchangePresetId === 'mexc' ||
               a.exchangePresetId === 'tabdeal' ||
@@ -1361,6 +1956,8 @@ export function registerAlertEngine(
               a.exchangePresetId === 'hyperliquid')
         ),
         exchangePresetId: a.exchangePresetId,
+        exchangeTargets: a.exchangeTargets,
+        hasChartSnapshot: Boolean(a.chartSnapshot),
         exchangeOrderSize: a.exchangeOrderSize,
         exchangeBuyOrderType: a.exchangeBuyOrderType,
         exchangeSellOrderType: a.exchangeSellOrderType,
@@ -1387,13 +1984,248 @@ export function registerAlertEngine(
       .filter((e) => e.ownerHash === ownerHash && (!Number.isFinite(since) || since <= 0 || e.triggeredAt > since))
       .map(({ ownerHash: _hidden, ...pub }) => pub);
 
+    const ownerTrades = tradeHistory
+      .filter((t) => t.ownerHash === ownerHash)
+      .slice(0, MAX_TRADES_PER_OWNER)
+      .map(({ ownerHash: _hidden, ...pub }) => pub);
+
     res.json({
       ok: true,
       workerRunning: true,
       pollIntervalSec: Math.round(POLL_INTERVAL_MS / 1000),
       alerts: ownerAlerts,
       events: ownerEvents,
+      tradeHistory: ownerTrades,
     });
+  });
+
+  app.post('/api/alerts/server/trade-history', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkMutationRate(ip)) {
+      res.status(429).json({ ok: false, error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+      return;
+    }
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const raw = (req.body as { trade?: Record<string, unknown> } | undefined)?.trade;
+    if (!raw || typeof raw !== 'object') {
+      res.status(400).json({ ok: false, error: 'اطلاعات معامله معتبر نیست.' });
+      return;
+    }
+    const id = String(raw.id || '').trim();
+    if (!SAFE_ID_RE.test(id)) {
+      res.status(400).json({ ok: false, error: 'شناسه معامله معتبر نیست.' });
+      return;
+    }
+    const entryPrice = Number(raw.entryPrice);
+    const exitPrice = Number(raw.exitPrice);
+    const quantity = Number(raw.quantity);
+    const realizedPnlUsd = Number(raw.realizedPnlUsd);
+    const realizedRoiPct = Number(raw.realizedRoiPct);
+    const leverage = Math.max(1, Math.min(200, Number(raw.leverage) || 1));
+    if (
+      !Number.isFinite(entryPrice) ||
+      entryPrice <= 0 ||
+      !Number.isFinite(exitPrice) ||
+      exitPrice <= 0 ||
+      !Number.isFinite(quantity) ||
+      quantity < 0 ||
+      !Number.isFinite(realizedPnlUsd) ||
+      !Number.isFinite(realizedRoiPct)
+    ) {
+      res.status(400).json({ ok: false, error: 'مقادیر عددی معامله معتبر نیست.' });
+      return;
+    }
+    const optNum = (v: unknown): number | undefined => {
+      const n = Number(v);
+      return v !== undefined && v !== null && Number.isFinite(n) ? n : undefined;
+    };
+    const rawReason = String(raw.closeReason || 'manual');
+    const closeReason: StoredServerTradeHistory['closeReason'] =
+      rawReason === 'liquidation' || rawReason === 'reverse' || rawReason === 'alert_exit' || rawReason === 'exchange_sync'
+        ? rawReason
+        : 'manual';
+    const rawSource = String(raw.source || 'manual');
+    const source: StoredServerTradeHistory['source'] =
+      rawSource === 'server_alert' || rawSource === 'exchange_sync' ? rawSource : 'manual';
+    const rawPriceSource = String(raw.priceSource || '');
+    const priceSource: StoredServerTradeHistory['priceSource'] =
+      rawPriceSource === 'exchange_fill' || rawPriceSource === 'exchange_position' || rawPriceSource === 'estimated'
+        ? rawPriceSource
+        : undefined;
+
+    appendTradeHistoryRecord({
+      id,
+      ownerHash,
+      pairLabel: String(raw.pairLabel || 'ETH / USDT').trim().slice(0, 64),
+      symbol: String(raw.symbol || 'ETHUSDT').trim().toUpperCase().slice(0, 32),
+      exchange: String(raw.exchange || 'paper').trim().toLowerCase().slice(0, 32),
+      executionMode: String(raw.executionMode || 'paper').trim().toLowerCase().slice(0, 32),
+      marketMode: raw.marketMode === 'spot' ? 'spot' : 'futures',
+      side: raw.side === 'short' ? 'short' : 'long',
+      leverage,
+      entryPrice,
+      exitPrice,
+      quantity,
+      marginUsd: optNum(raw.marginUsd),
+      realizedPnlUsd,
+      realizedRoiPct,
+      openedAt: Number.isFinite(Number(raw.openedAt)) ? Number(raw.openedAt) : Date.now(),
+      closedAt: Number.isFinite(Number(raw.closedAt)) ? Number(raw.closedAt) : Date.now(),
+      closeReason,
+      source,
+      alertId: typeof raw.alertId === 'string' ? raw.alertId.trim().slice(0, 96) : undefined,
+      alertName: typeof raw.alertName === 'string' ? raw.alertName.trim().slice(0, 96) : undefined,
+      apiProfileId: typeof raw.apiProfileId === 'string' ? raw.apiProfileId.trim().slice(0, 80) : undefined,
+      apiProfileName: typeof raw.apiProfileName === 'string' ? raw.apiProfileName.trim().slice(0, 64) : undefined,
+      exitReason: typeof raw.exitReason === 'string' ? raw.exitReason.trim().slice(0, 64) : undefined,
+      orderId: typeof raw.orderId === 'string' ? raw.orderId.trim().slice(0, 80) : undefined,
+      siteEntryPrice: optNum(raw.siteEntryPrice),
+      siteExitPrice: optNum(raw.siteExitPrice),
+      sitePnlUsd: optNum(raw.sitePnlUsd),
+      siteRoiPct: optNum(raw.siteRoiPct),
+      exchangeEntryPrice: optNum(raw.exchangeEntryPrice),
+      exchangeExitPrice: optNum(raw.exchangeExitPrice),
+      exchangePnlUsd: optNum(raw.exchangePnlUsd),
+      exchangeRoiPct: optNum(raw.exchangeRoiPct),
+      entryDiffUsd: optNum(raw.entryDiffUsd),
+      entryDiffPct: optNum(raw.entryDiffPct),
+      exitDiffUsd: optNum(raw.exitDiffUsd),
+      exitDiffPct: optNum(raw.exitDiffPct),
+      pnlDiffUsd: optNum(raw.pnlDiffUsd),
+      roiDiffPct: optNum(raw.roiDiffPct),
+      feeUsd: optNum(raw.feeUsd),
+      priceSource,
+    });
+    persistStore();
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/alerts/server/trade-history', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkMutationRate(ip)) {
+      res.status(429).json({ ok: false, error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+      return;
+    }
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const before = tradeHistory.length;
+    tradeHistory = tradeHistory.filter((t) => t.ownerHash !== ownerHash);
+    if (tradeHistory.length !== before) {
+      persistStore();
+    }
+    res.json({ ok: true, deletedCount: before - tradeHistory.length });
+  });
+
+  // Per-alert isolated trigger & trade history (strictly separate from under-chart global exchange history)
+  app.get('/api/alerts/server/:id/history', (req, res) => {
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const alertId = String(req.params.id || '').trim();
+    if (!SAFE_ID_RE.test(alertId)) {
+      res.status(400).json({ ok: false, error: 'شناسه هشدار معتبر نیست.' });
+      return;
+    }
+    const alertEvents = events
+      .filter((e) => e.ownerHash === ownerHash && e.alertId === alertId)
+      .slice(0, 100)
+      .map(({ ownerHash: _hidden, ...pub }) => pub);
+    const alertTrades = tradeHistory
+      .filter((t) => t.ownerHash === ownerHash && t.alertId === alertId)
+      .slice(0, 100)
+      .map(({ ownerHash: _hidden, ...pub }) => pub);
+
+    let sitePnlSum = 0;
+    let siteCount = 0;
+    let exchangePnlSum = 0;
+    let pnlDiffSum = 0;
+    let diffCount = 0;
+    let wins = 0;
+    for (const t of alertTrades) {
+      const exPnl = typeof t.exchangePnlUsd === 'number' ? t.exchangePnlUsd : t.realizedPnlUsd;
+      exchangePnlSum += exPnl;
+      if (exPnl > 0) wins += 1;
+      if (typeof t.sitePnlUsd === 'number') {
+        sitePnlSum += t.sitePnlUsd;
+        siteCount += 1;
+        pnlDiffSum += typeof t.pnlDiffUsd === 'number' ? t.pnlDiffUsd : exPnl - t.sitePnlUsd;
+        diffCount += 1;
+      }
+    }
+
+    res.json({
+      ok: true,
+      alertId,
+      events: alertEvents,
+      trades: alertTrades,
+      summary: {
+        eventsCount: alertEvents.length,
+        tradesCount: alertTrades.length,
+        winsCount: wins,
+        sitePnlSum: siteCount > 0 ? sitePnlSum : null,
+        exchangePnlSum,
+        pnlDiffSum: diffCount > 0 ? pnlDiffSum : null,
+      },
+    });
+  });
+
+  app.delete('/api/alerts/server/:id/history', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkMutationRate(ip)) {
+      res.status(429).json({ ok: false, error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+      return;
+    }
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const alertId = String(req.params.id || '').trim();
+    if (!SAFE_ID_RE.test(alertId)) {
+      res.status(400).json({ ok: false, error: 'شناسه هشدار معتبر نیست.' });
+      return;
+    }
+    const beforeEv = events.length;
+    const beforeTr = tradeHistory.length;
+    events = events.filter((e) => !(e.ownerHash === ownerHash && e.alertId === alertId));
+    tradeHistory = tradeHistory.filter((t) => !(t.ownerHash === ownerHash && t.alertId === alertId));
+    if (events.length !== beforeEv || tradeHistory.length !== beforeTr) {
+      persistStore();
+    }
+    res.json({
+      ok: true,
+      deletedEvents: beforeEv - events.length,
+      deletedTrades: beforeTr - tradeHistory.length,
+    });
+  });
+
+  // Retrieve the temporary chart + strategy snapshot saved alongside an alert
+  app.get('/api/alerts/server/:id/snapshot', (req, res) => {
+    const ownerHash = readOwnerHash(req);
+    if (!ownerHash) {
+      res.status(401).json({ ok: false, error: 'شناسه مالک هشدار نامعتبر است.' });
+      return;
+    }
+    const alertId = String(req.params.id || '').trim();
+    if (!SAFE_ID_RE.test(alertId)) {
+      res.status(400).json({ ok: false, error: 'شناسه هشدار معتبر نیست.' });
+      return;
+    }
+    const found = alerts.find((a) => a.ownerHash === ownerHash && a.id === alertId);
+    if (!found) {
+      res.status(404).json({ ok: false, error: 'هشدار مورد نظر یافت نشد.' });
+      return;
+    }
+    res.json({ ok: true, chartSnapshot: found.chartSnapshot ?? null });
   });
 
   app.post('/api/alerts/server', async (req, res) => {
@@ -1646,6 +2478,7 @@ export function registerAlertEngine(
     let exchangeTslSellLimitOffset: number | undefined;
     let exchangeLimitOffsetPct: number | undefined;
     let exchangeTemplate: string | undefined;
+    let exchangeTargets: AlertExchangeTargetInput[] | undefined;
     if (exEnabled) {
       const ex = body.exchangeWebhook!;
       const presetId: ExchangeWebhookPresetId =
@@ -1668,7 +2501,30 @@ export function registerAlertEngine(
       const offsetPct = clampLimitOffsetPct(ex.limitOffsetPct ?? 0);
       const tpl = typeof ex.customTemplate === 'string' ? ex.customTemplate.trim() : '';
 
-      if (
+      // Sanitize & strictly verify ownership of simultaneous multi-API targets (if provided)
+      const rawTargets = Array.isArray(rawAlert.exchangeTargets) ? rawAlert.exchangeTargets : [];
+      const validatedTargets: AlertExchangeTargetInput[] = [];
+      for (const item of rawTargets.slice(0, 10)) {
+        if (!item || typeof item !== 'object') continue;
+        const recObj = item as Record<string, unknown>;
+        const profileId = String(recObj.profileId || '').trim();
+        if (!profileId || !isValidDirectExchangeId(recObj.exchange)) continue;
+        const ownedProf = getDecryptedExchangeProfile(ownerHash, profileId);
+        if (!ownedProf || ownedProf.exchange !== recObj.exchange) continue;
+        if (validatedTargets.some((t) => t.profileId === ownedProf.id)) continue;
+        validatedTargets.push({
+          profileId: ownedProf.id,
+          exchange: ownedProf.exchange,
+          label: ownedProf.label,
+          orderSize: typeof recObj.orderSize === 'string' && recObj.orderSize.trim() ? recObj.orderSize.trim().slice(0, 32) : undefined,
+          symbolOverride: typeof recObj.symbolOverride === 'string' && recObj.symbolOverride.trim() ? recObj.symbolOverride.trim().slice(0, 48) : undefined,
+        });
+      }
+      if (validatedTargets.length > 0) {
+        exchangeTargets = validatedTargets;
+        exchangePresetId = validatedTargets[0].exchange;
+        exchangeWebhookUrl = '';
+      } else if (
         presetId === 'lbank' ||
         presetId === 'mexc' ||
         presetId === 'tabdeal' ||
@@ -1776,7 +2632,7 @@ export function registerAlertEngine(
       );
     const compoundReinvestPct = rawCompoundEnabled
       ? Math.max(
-          10,
+          1,
           Math.min(
             100,
             Math.round(
@@ -1855,6 +2711,18 @@ export function registerAlertEngine(
       exchangeTslSellLimitOffset,
       exchangeLimitOffsetPct,
       exchangeTemplate,
+      exchangeTargets,
+      chartSnapshot: (() => {
+        const snap = rawAlert.chartSnapshot;
+        if (!snap || typeof snap !== 'object' || Array.isArray(snap)) return undefined;
+        try {
+          const serialized = JSON.stringify(snap);
+          if (serialized.length > MAX_CHART_SNAPSHOT_BYTES) return undefined;
+          return JSON.parse(serialized) as Record<string, unknown>;
+        } catch {
+          return undefined;
+        }
+      })(),
       compoundEnabled: rawCompoundEnabled || undefined,
       compoundInitialSize,
       compoundCurrentSize: compoundInitialSize,
@@ -2026,7 +2894,7 @@ export function registerAlertEngine(
           }
         }
         if (found.kind === 'pine' && typeof ex.compoundReinvestPct === 'number' && Number.isFinite(ex.compoundReinvestPct)) {
-          found.compoundReinvestPct = Math.max(10, Math.min(100, Math.round(ex.compoundReinvestPct)));
+          found.compoundReinvestPct = Math.max(1, Math.min(100, Math.round(ex.compoundReinvestPct)));
         }
         found.exchangeBuyOrderType = normalizeExchangeOrderType(ex.buyOrderType ?? found.exchangeBuyOrderType);
         found.exchangeSellOrderType = normalizeExchangeOrderType(ex.sellOrderType ?? found.exchangeSellOrderType);
@@ -2149,6 +3017,10 @@ export function registerAlertEngine(
         limitOffsetPct: found.exchangeLimitOffsetPct ?? 0,
         customTemplate: found.exchangeTemplate,
       },
+      exchangeTargets:
+        Array.isArray(found.exchangeTargets) && found.exchangeTargets.length > 0
+          ? found.exchangeTargets
+          : undefined,
     });
 
     const exRes = delivery.exchange;

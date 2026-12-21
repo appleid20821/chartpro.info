@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Download,
+  FileText,
   Headphones,
   Loader2,
   LogIn,
+  Paperclip,
   RefreshCw,
   Send,
   Shield,
@@ -12,11 +15,14 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {
+  apiChatDownloadAdminFile,
+  apiChatGuestGetMessages,
   apiChatGuestInitSupport,
   apiChatGuestSendMessage,
+  apiChatGuestUploadFile,
   connectGuestSupportWebSocket,
 } from '../lib/chatApi';
-import type { ChatMessage } from '../types/chat';
+import type { ChatFileMeta, ChatMessage } from '../types/chat';
 
 interface GuestSupportChatViewProps {
   onRequestSignIn: () => void;
@@ -44,11 +50,32 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [closedNotice, setClosedNotice] = useState<string | null>(null);
 
   const wsRef = useRef<{ close: () => void } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const syncGuestMessagesSilent = async () => {
+    try {
+      const res = await apiChatGuestGetMessages();
+      if (!res.hasSession) return;
+      setMessages((prev) => {
+        if (
+          prev.length === res.messages.length &&
+          prev[prev.length - 1]?.id === res.messages[res.messages.length - 1]?.id &&
+          prev[0]?.id === res.messages[0]?.id
+        ) {
+          return prev;
+        }
+        return res.messages;
+      });
+    } catch {
+      // ignore transient background poll errors
+    }
+  };
 
   const initSession = async (preferredName?: string) => {
     setLoading(true);
@@ -65,7 +92,14 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
 
       const ctrl = connectGuestSupportWebSocket({
         wsTicket: res.wsTicket,
+        getFreshWsTicket: async () => {
+          const refreshed = await apiChatGuestInitSupport();
+          return refreshed.wsTicket || null;
+        },
         onConnectionChange: (connected) => setWsConnected(connected),
+        onReady: () => {
+          void syncGuestMessagesSilent();
+        },
         onMessage: (msg) => {
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
         },
@@ -93,6 +127,28 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
     };
   }, []);
 
+  // Resilient HTTP polling fallback so admin replies always reach guests even if WS drops/is blocked
+  useEffect(() => {
+    const intervalMs = wsConnected ? 10_000 : 3_000;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void syncGuestMessagesSilent();
+    }, intervalMs);
+
+    const handleVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      void syncGuestMessagesSilent();
+    };
+    window.addEventListener('focus', handleVisible);
+    document.addEventListener('visibilitychange', handleVisible);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', handleVisible);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, [wsConnected]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
@@ -118,6 +174,54 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
       setError(err instanceof Error ? err.message : 'ارسال پیام ناموفق بود.');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleUploadFile = async (file: File | null) => {
+    if (!file || uploadingFile) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError('حداکثر حجم مجاز فایل ۱۰ مگابایت است.');
+      return;
+    }
+    setUploadingFile(true);
+    setError(null);
+    setClosedNotice(null);
+    try {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('خواندن فایل ناموفق بود.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiChatGuestUploadFile({
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        dataBase64,
+        caption: draft.trim() || undefined,
+        guestName: guestName.trim() || undefined,
+      });
+      setDraft('');
+      setGuestId(res.guestId);
+      setGuestName(res.guestName);
+      setMessages((prev) =>
+        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
+      );
+      if (!wsConnected) {
+        void initSession(res.guestName);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ارسال فایل ناموفق بود.');
+    } finally {
+      setUploadingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleDownloadFile = async (file: ChatFileMeta) => {
+    try {
+      await apiChatDownloadAdminFile(file.fileId, file.originalName, null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در دانلود فایل.');
     }
   };
 
@@ -256,9 +360,40 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
                       {formatTimeShort(msg.createdAtMs)}
                     </span>
                   </div>
-                  <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
-                    {msg.text}
-                  </p>
+                  {msg.kind === 'file' && msg.file ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2.5 p-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold truncate text-slate-900 dark:text-white">
+                              {msg.file.originalName}
+                            </div>
+                            <div className="text-[10px] text-slate-500 font-mono-num">
+                              {(msg.file.sizeBytes / 1024).toFixed(1)} KB
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadFile(msg.file!)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          دانلود
+                        </button>
+                      </div>
+                      {msg.text && !msg.text.startsWith('فایل ارسال شد:') && (
+                        <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
+                          {msg.text}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words text-slate-800 dark:text-slate-100">
+                      {msg.text}
+                    </p>
+                  )}
                 </div>
               </div>
             );
@@ -273,11 +408,28 @@ export const GuestSupportChatView: React.FC<GuestSupportChatViewProps> = ({
         className="shrink-0 p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 flex items-center gap-2"
       >
         <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => void handleUploadFile(e.target.files?.[0] || null)}
+        />
+        <button
+          type="button"
+          disabled={uploadingFile}
+          onClick={() => fileInputRef.current?.click()}
+          title="ارسال فایل به مدیر سایت (حداکثر ۱۰ مگابایت)"
+          className="p-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+        >
+          <Paperclip className="w-4 h-4" />
+        </button>
+        <input
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           maxLength={1200}
-          placeholder="پیام خود را برای مدیر سایت بنویسید..."
+          placeholder={
+            uploadingFile ? 'در حال ارسال فایل به مدیر...' : 'پیام خود را برای مدیر سایت بنویسید...'
+          }
           className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
         />
         <button

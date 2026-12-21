@@ -33,6 +33,10 @@ import { registerMexcRoutes } from './src/server/mexcApi.ts';
 import { registerTabdealRoutes } from './src/server/tabdealApi.ts';
 import { registerBingxRoutes } from './src/server/bingxApi.ts';
 import { registerHyperliquidRoutes } from './src/server/hyperliquidApi.ts';
+import { registerExchangeProfileRoutes } from './src/server/exchangeProfilesStore.ts';
+import { registerIptvProxyRoutes } from './src/server/iptvProxy.ts';
+import { registerIptvRecorderRoutes } from './src/server/iptvRecorder.ts';
+import { registerMasterBackupRoutes } from './src/server/masterBackupStore.ts';
 import {
   buildRobotsTxt,
   buildSitemapXml,
@@ -109,7 +113,13 @@ app.use((_req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   next();
 });
-app.use(express.json({ limit: '1mb' }));
+const defaultJsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/workspace/master-backups')) {
+    return next();
+  }
+  return defaultJsonParser(req, res, next);
+});
 app.use(createDebugHttpMiddleware());
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -145,6 +155,8 @@ registerMexcRoutes(app, CACHE_DIR);
 registerTabdealRoutes(app, CACHE_DIR);
 registerBingxRoutes(app, CACHE_DIR);
 registerHyperliquidRoutes(app, CACHE_DIR);
+registerExchangeProfileRoutes(app, CACHE_DIR);
+registerIptvProxyRoutes(app);
 const accessControl = registerAccessControlRoutes(app, CACHE_DIR, {
   onClearCaches: () => {
     const clearedMemoryEntries = memoryDatasets.size;
@@ -175,6 +187,8 @@ registerChatSystem(app, httpServer, CACHE_DIR, accessControl);
 registerSshTerminalWs(httpServer, accessControl);
 registerDebugConsole(app, httpServer, CACHE_DIR, accessControl);
 registerPineCatalogRoutes(app, CACHE_DIR, accessControl);
+registerIptvRecorderRoutes(app, CACHE_DIR, accessControl);
+registerMasterBackupRoutes(app, CACHE_DIR, accessControl);
 
 const SYMBOL_REGEX = /^[A-Z0-9]{2,24}$/;
 const CHAIN_REGEX = /^[a-z0-9-]{2,32}$/;

@@ -1,4 +1,5 @@
 import type { BacktestSettings, Timeframe } from '../types/market';
+import type { ClosedTradeRecord } from './realtimeTrading';
 import type {
   OscillatorAlertCondition,
   PineSignalFilter,
@@ -17,6 +18,8 @@ import {
   type LimitOffsetMode,
 } from './exchangeWebhooks';
 import { formatAssetPrice } from './format';
+import type { TabFullLiveSnapshot } from './masterWorkspaceBackup';
+import type { AlertApiDeliveryItem, AlertExchangeTarget } from './exchangeProfilesClient';
 
 export type AlertKind = 'price' | 'oscillator' | 'pine' | 'volume';
 export type AlertCondition = 'crossing' | 'crossing_up' | 'crossing_down';
@@ -86,6 +89,9 @@ export interface PriceAlert {
   lastCheckedAt?: number;
   lastEvalError?: string;
   exchangePresetId?: string;
+  exchangeTargets?: AlertExchangeTarget[];
+  chartSnapshot?: TabFullLiveSnapshot;
+  hasChartSnapshot?: boolean;
   exchangeOrderSize?: string;
   exchangeBuyOrderType?: string;
   exchangeSellOrderType?: string;
@@ -124,9 +130,13 @@ export interface ServerAlertEvent {
   targetPrice: number;
   triggeredPrice: number;
   signalSummary: string;
+  signalAction?: 'buy' | 'sell';
+  isExit?: boolean;
+  exitReason?: string;
   message: string;
   triggeredAt: number;
   deliverySummary?: string;
+  apiDeliveries?: AlertApiDeliveryItem[];
 }
 
 export interface TriggeredAlertToast {
@@ -223,10 +233,23 @@ export function loadPriceAlerts(scopeKey: string): PriceAlert[] {
 }
 
 export function savePriceAlerts(scopeKey: string, alerts: PriceAlert[]): void {
+  const storageKey = `ethlab_price_alerts_v1_${sanitizeScope(scopeKey)}`;
+  const sliced = alerts.slice(0, 120);
   try {
-    localStorage.setItem(`ethlab_price_alerts_v1_${sanitizeScope(scopeKey)}`, JSON.stringify(alerts.slice(0, 120)));
+    localStorage.setItem(storageKey, JSON.stringify(sliced));
   } catch {
-    // ignore quota errors
+    // If inline chart snapshots exceed browser localStorage quota, strip them locally
+    // (server still retains chartSnapshot and serves it via /api/alerts/server/:id/snapshot).
+    try {
+      const compact = sliced.map((a) => {
+        if (!a.chartSnapshot) return a;
+        const { chartSnapshot: _drop, ...rest } = a;
+        return { ...rest, hasChartSnapshot: true };
+      });
+      localStorage.setItem(storageKey, JSON.stringify(compact));
+    } catch {
+      // ignore quota errors
+    }
   }
 }
 
@@ -299,7 +322,7 @@ export function loadAlertChannels(scopeKey: string): AlertChannelsConfig {
         compoundEnabled: Boolean(rawEx.compoundEnabled),
         compoundReinvestPct:
           typeof rawEx.compoundReinvestPct === 'number' && Number.isFinite(rawEx.compoundReinvestPct)
-            ? Math.max(10, Math.min(100, Math.round(rawEx.compoundReinvestPct)))
+            ? Math.max(1, Math.min(100, Math.round(rawEx.compoundReinvestPct)))
             : 100,
       },
     };
@@ -438,6 +461,7 @@ export async function dispatchRemoteAlertChannels(params: {
   sendTelegram: boolean;
   sendWebhook: boolean;
   sendExchange?: boolean;
+  exchangeTargets?: AlertExchangeTarget[];
 }): Promise<{
   telegram?: { ok: boolean; error?: string };
   webhook?: { ok: boolean; status?: number; error?: string };
@@ -507,6 +531,10 @@ export async function dispatchRemoteAlertChannels(params: {
               customTemplate: params.channels.exchangeWebhook.customTemplate,
             }
           : { enabled: false },
+        exchangeTargets:
+          params.sendExchange && Array.isArray(params.exchangeTargets) && params.exchangeTargets.length > 0
+            ? params.exchangeTargets
+            : undefined,
       }),
     });
 
@@ -555,6 +583,8 @@ export interface ServerAlertSyncResponse {
     lastEvalError?: string;
     hasExchange?: boolean;
     exchangePresetId?: string;
+    exchangeTargets?: AlertExchangeTarget[];
+    hasChartSnapshot?: boolean;
     exchangeOrderSize?: string;
     exchangeBuyOrderType?: string;
     exchangeSellOrderType?: string;
@@ -583,6 +613,7 @@ export interface ServerAlertSyncResponse {
     pineBacktestSettings?: Partial<BacktestSettings>;
   }>;
   events?: ServerAlertEvent[];
+  tradeHistory?: ClosedTradeRecord[];
   error?: string;
 }
 
@@ -834,3 +865,130 @@ export async function syncTestFireServerAlert(params: {
     return { ok: false, error: 'ارتباط با سرور برای تست اجرای آلارم برقرار نشد.' };
   }
 }
+
+export async function syncRecordTradeHistory(params: {
+  ownerKey: string;
+  trade: ClosedTradeRecord;
+}): Promise<{ ok: boolean }> {
+  if (!params.ownerKey) return { ok: false };
+  try {
+    const res = await fetch('/api/alerts/server/trade-history', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Alert-Owner-Key': params.ownerKey,
+      },
+      body: JSON.stringify({ trade: params.trade }),
+    });
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function syncClearTradeHistory(params: { ownerKey: string }): Promise<{ ok: boolean }> {
+  if (!params.ownerKey) return { ok: false };
+  try {
+    const res = await fetch('/api/alerts/server/trade-history', {
+      method: 'DELETE',
+      headers: {
+        'X-Alert-Owner-Key': params.ownerKey,
+      },
+    });
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export interface IsolatedAlertHistoryResponse {
+  ok: boolean;
+  alertId?: string;
+  events: ServerAlertEvent[];
+  trades: ClosedTradeRecord[];
+  summary?: {
+    eventsCount: number;
+    tradesCount: number;
+    totalSitePnlUsd: number;
+    totalExchangePnlUsd: number;
+    totalPnlDiffUsd: number;
+  };
+  error?: string;
+}
+
+export async function syncFetchAlertHistory(params: {
+  ownerKey: string;
+  alertId: string;
+}): Promise<IsolatedAlertHistoryResponse> {
+  if (!params.ownerKey || !params.alertId) {
+    return { ok: false, events: [], trades: [], error: 'شناسه آلارم نامعتبر است.' };
+  }
+  try {
+    const res = await fetch(`/api/alerts/server/${encodeURIComponent(params.alertId)}/history`, {
+      headers: { 'X-Alert-Owner-Key': params.ownerKey },
+    });
+    const json = (await res.json().catch(() => ({}))) as Partial<IsolatedAlertHistoryResponse>;
+    if (!res.ok || !json.ok) {
+      return {
+        ok: false,
+        events: [],
+        trades: [],
+        error: json.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      alertId: json.alertId,
+      events: Array.isArray(json.events) ? json.events : [],
+      trades: Array.isArray(json.trades) ? json.trades : [],
+      summary: json.summary,
+    };
+  } catch {
+    return { ok: false, events: [], trades: [], error: 'خطا در دریافت تاریخچه این آلارم.' };
+  }
+}
+
+export async function syncClearAlertHistory(params: {
+  ownerKey: string;
+  alertId: string;
+}): Promise<{ ok: boolean }> {
+  if (!params.ownerKey || !params.alertId) return { ok: false };
+  try {
+    const res = await fetch(`/api/alerts/server/${encodeURIComponent(params.alertId)}/history`, {
+      method: 'DELETE',
+      headers: { 'X-Alert-Owner-Key': params.ownerKey },
+    });
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function syncFetchAlertSnapshot(params: {
+  ownerKey: string;
+  alertId: string;
+}): Promise<{ ok: boolean; chartSnapshot: TabFullLiveSnapshot | null; error?: string }> {
+  if (!params.ownerKey || !params.alertId) {
+    return { ok: false, chartSnapshot: null, error: 'شناسه آلارم نامعتبر است.' };
+  }
+  try {
+    const res = await fetch(`/api/alerts/server/${encodeURIComponent(params.alertId)}/snapshot`, {
+      headers: { 'X-Alert-Owner-Key': params.ownerKey },
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      chartSnapshot?: TabFullLiveSnapshot | null;
+      error?: string;
+    };
+    if (!res.ok || !json.ok) {
+      return { ok: false, chartSnapshot: null, error: json.error || `HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      chartSnapshot: json.chartSnapshot ?? null,
+    };
+  } catch {
+    return { ok: false, chartSnapshot: null, error: 'خطا در بازیابی تنظیمات چارت آلارم.' };
+  }
+}
+

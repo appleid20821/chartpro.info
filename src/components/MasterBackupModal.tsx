@@ -2,9 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Check,
+  Cloud,
+  CloudOff,
   Download,
   FileUp,
   HardDriveDownload,
+  Loader2,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -19,12 +22,20 @@ interface MasterBackupModalProps {
   onClose: () => void;
   backups: MasterWorkspaceBackup[];
   activeTabsCount: number;
-  onSaveNewBackup: (name: string) => { ok: boolean; name: string };
-  onOverwriteBackup: (backupId: string) => boolean;
+  cloudAuthenticated: boolean;
+  cloudEmail: string | null;
+  isSyncingCloud: boolean;
+  onRefreshCloud: () => void;
+  onSaveNewBackup: (
+    name: string
+  ) => Promise<{ ok: boolean; name: string; savedToServer?: boolean; error?: string }>;
+  onOverwriteBackup: (
+    backupId: string
+  ) => Promise<{ ok: boolean; savedToServer?: boolean; error?: string }>;
   onRestoreBackup: (backupId: string) => boolean;
-  onRenameBackup: (backupId: string, nextName: string) => void;
-  onDeleteBackup: (backupId: string) => void;
-  onImportBackupFile: (jsonText: string) => { ok: boolean; message: string };
+  onRenameBackup: (backupId: string, nextName: string) => void | Promise<void>;
+  onDeleteBackup: (backupId: string) => void | Promise<void>;
+  onImportBackupFile: (jsonText: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 function formatBackupDate(ts: number): string {
@@ -64,6 +75,10 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
   onClose,
   backups,
   activeTabsCount,
+  cloudAuthenticated,
+  cloudEmail,
+  isSyncingCloud,
+  onRefreshCloud,
   onSaveNewBackup,
   onOverwriteBackup,
   onRestoreBackup,
@@ -74,6 +89,8 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
   const [nameDraft, setNameDraft] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [busyBackupId, setBusyBackupId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -88,26 +105,36 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
 
   useEffect(() => {
     if (!feedback) return;
-    const t = window.setTimeout(() => setFeedback(null), 3200);
+    const t = window.setTimeout(() => setFeedback(null), 4000);
     return () => window.clearTimeout(t);
   }, [feedback]);
 
   if (!isOpen) return null;
 
-  const handleSaveSubmit = (e?: React.FormEvent) => {
+  const handleSaveSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const res = onSaveNewBackup(nameDraft);
-    if (res.ok) {
-      setNameDraft('');
-      setFeedback({
-        type: 'ok',
-        text: `بکاپ کامل «${res.name}» با تمام تب‌ها، چیدمان‌ها، استراتژی‌ها، خطوط، آلارم‌ها و پنجره‌های باز ذخیره شد.`,
-      });
-    } else {
-      setFeedback({
-        type: 'err',
-        text: 'حافظه مرورگر پر است؛ یک بکاپ قدیمی را حذف کنید یا خروجی فایل JSON بگیرید.',
-      });
+    if (isSaving) return;
+    setIsSaving(true);
+    try {
+      const res = await onSaveNewBackup(nameDraft);
+      if (res.ok) {
+        setNameDraft('');
+        setFeedback({
+          type: 'ok',
+          text: res.savedToServer
+            ? `بکاپ کامل «${res.name}» با موفقیت روی سرور ذخیره شد و در همه دستگاه‌ها قابل بازیابی است.`
+            : `بکاپ کامل «${res.name}» با تمام تب‌ها، چیدمان‌ها، استراتژی‌ها، خطوط، آلارم‌ها و پنجره‌های باز ذخیره شد.`,
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text:
+            res.error ||
+            'ذخیره بکاپ ناموفق بود؛ یک بکاپ قدیمی را حذف کنید یا خروجی فایل JSON بگیرید.',
+        });
+      }
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -115,19 +142,22 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setIsSaving(true);
     try {
       const text = await file.text();
-      const res = onImportBackupFile(text);
+      const res = await onImportBackupFile(text);
       setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
     } catch {
       setFeedback({ type: 'err', text: 'خواندن فایل بکاپ ناموفق بود.' });
+    } finally {
+      setIsSaving(false);
     }
   };
 
   const handleCommitRename = (backupId: string) => {
     const cleaned = renameDraft.trim();
     if (cleaned) {
-      onRenameBackup(backupId, cleaned);
+      void onRenameBackup(backupId, cleaned);
       setFeedback({ type: 'ok', text: `نام بکاپ به «${cleaned}» تغییر یافت.` });
     }
     setRenamingId(null);
@@ -190,9 +220,43 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
         </div>
 
         <div className="p-5 space-y-5">
+          {/* Cloud Server Sync Strip */}
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-[11.5px] ${
+              cloudAuthenticated
+                ? 'border-sky-500/30 bg-sky-500/8 text-sky-800 dark:text-sky-200'
+                : 'border-amber-500/30 bg-amber-500/8 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {cloudAuthenticated ? (
+                <Cloud className="w-4 h-4 text-sky-500 shrink-0" />
+              ) : (
+                <CloudOff className="w-4 h-4 text-amber-500 shrink-0" />
+              )}
+              <span className="leading-snug truncate">
+                {cloudAuthenticated
+                  ? `ذخیره‌سازی روی سرور فعال است${cloudEmail ? ` (${cloudEmail})` : ''} — بکاپ‌ها در همه دستگاه‌ها همگام می‌شوند.`
+                  : 'در حالت مهمان، ذخیره کلی فقط در همین مرورگر می‌ماند. برای دسترسی در دستگاه‌های دیگر وارد حساب کاربری شوید.'}
+              </span>
+            </div>
+            {cloudAuthenticated && (
+              <button
+                type="button"
+                disabled={isSyncingCloud}
+                onClick={onRefreshCloud}
+                title="بروزرسانی لیست از سرور"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-sky-500/35 hover:bg-sky-500/15 text-[10.5px] font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span>همگام‌سازی</span>
+              </button>
+            )}
+          </div>
+
           {/* Save Everything Now Card */}
           <form
-            onSubmit={handleSaveSubmit}
+            onSubmit={(e) => void handleSaveSubmit(e)}
             className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 space-y-2.5"
           >
             <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
@@ -210,10 +274,15 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
               />
               <button
                 type="submit"
-                className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={isSaving}
+                className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Save className="w-3.5 h-3.5" />
-                ذخیره کلی همه چیز
+                {isSaving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                {isSaving ? 'در حال ذخیره...' : 'ذخیره کلی همه چیز'}
               </button>
             </div>
           </form>
@@ -242,7 +311,12 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
               </span>
             </div>
 
-            {backups.length === 0 ? (
+            {isSyncingCloud && backups.length === 0 ? (
+              <div className="px-4 py-6 rounded-xl border border-dashed border-slate-200 dark:border-[#1E2636] text-center text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-500" />
+                <span>در حال دریافت بکاپ‌های ذخیره‌شده از سرور...</span>
+              </div>
+            ) : backups.length === 0 ? (
               <div className="px-4 py-6 rounded-xl border border-dashed border-slate-200 dark:border-[#1E2636] text-center text-xs text-slate-500 dark:text-slate-400">
                 هنوز بکاپ کاملی ذخیره نشده است. روی «ذخیره کلی همه چیز» بزنید تا یک نسخه کامل از تمام تب‌ها، چیدمان‌ها، استراتژی‌ها، خطوط چارت، آلارم‌ها و پنجره‌های باز ثبت شود.
               </div>
@@ -329,25 +403,35 @@ export const MasterBackupModal: React.FC<MasterBackupModalProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => {
-                              const ok = onOverwriteBackup(bk.id);
-                              setFeedback(
-                                ok
-                                  ? {
-                                      type: 'ok',
-                                      text: `بکاپ «${bk.name}» با وضعیت جدید کل سایت بروزرسانی شد.`,
-                                    }
-                                  : {
-                                      type: 'err',
-                                      text: 'حافظه مرورگر برای بروزرسانی کافی نبود.',
-                                    }
-                              );
+                            disabled={busyBackupId === bk.id}
+                            onClick={async () => {
+                              setBusyBackupId(bk.id);
+                              try {
+                                const res = await onOverwriteBackup(bk.id);
+                                setFeedback(
+                                  res.ok
+                                    ? {
+                                        type: 'ok',
+                                        text: res.savedToServer
+                                          ? `بکاپ «${bk.name}» با وضعیت جدید روی سرور بروزرسانی شد.`
+                                          : `بکاپ «${bk.name}» با وضعیت جدید کل سایت بروزرسانی شد.`,
+                                      }
+                                    : {
+                                        type: 'err',
+                                        text: res.error || 'بروزرسانی بکاپ ناموفق بود.',
+                                      }
+                                );
+                              } finally {
+                                setBusyBackupId(null);
+                              }
                             }}
                             title="بروزرسانی این بکاپ با وضعیت فعلی کل سایت"
                             aria-label="بروزرسانی بکاپ"
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200/70 dark:hover:bg-[#1A2233] transition-colors cursor-pointer"
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200/70 dark:hover:bg-[#1A2233] transition-colors cursor-pointer disabled:opacity-50"
                           >
-                            <RefreshCw className="w-3.5 h-3.5" />
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${busyBackupId === bk.id ? 'animate-spin' : ''}`}
+                            />
                           </button>
 
                           <button
