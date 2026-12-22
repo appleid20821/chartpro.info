@@ -544,6 +544,18 @@ export interface OptimizerTrialResult {
   score: number;
 }
 
+export interface OptimizerServerHardwareInfo {
+  logicalCores: number;
+  cgroupCpuLimit: number | null;
+  effectiveCores: number;
+  recommendedWorkers: number;
+  maxWorkers: number;
+  cpuModel: string;
+  totalMemoryMb: number;
+  availableMemoryMb: number;
+  sharedMemorySupported: boolean;
+}
+
 export interface OptimizerJobStatus {
   jobId: string;
   status: 'fetching' | 'running' | 'completed' | 'cancelled' | 'failed';
@@ -574,6 +586,9 @@ export interface OptimizerJobStatus {
     kind: 'int' | 'float' | 'bool' | 'string' | 'source' | 'color';
   }>;
   totalStoredResults: number;
+  workerThreadsUsed?: number;
+  detectedCpuCores?: number;
+  executionMode?: 'multi_core' | 'single_core';
   telegramStatus?: {
     enabled: boolean;
     sent: boolean;
@@ -581,3 +596,4 @@ export interface OptimizerJobStatus {
     error?: string;
   };
 }
+

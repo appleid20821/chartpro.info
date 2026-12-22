@@ -14,6 +14,7 @@ import type {
   OptimizerJobStatus,
   OptimizerObjective,
   OptimizerParamInput,
+  OptimizerServerHardwareInfo,
   PineCatalogAdminPayload,
   PineCatalogScript,
   PineLibraryRecord,
@@ -1207,6 +1208,7 @@ export async function apiStartStrategyOptimizer(
     trials: number;
     unlimited?: boolean;
     minTrades: number;
+    workerThreads?: number | 'auto';
     selectedParams: OptimizerParamInput[];
     telegram?: {
       enabled?: boolean;
@@ -1253,6 +1255,21 @@ export async function apiGetLatestOptimizerJob(
     return null;
   }
   return data.job ?? null;
+}
+
+export async function apiGetOptimizerHardware(
+  walletAddress?: string | null,
+  tabScopeId?: string
+): Promise<OptimizerServerHardwareInfo | null> {
+  const headers = appendTabScopeHeader(await buildAuthHeaders(false, walletAddress), tabScopeId);
+  const res = await fetch('/api/optimizer/hardware', {
+    method: 'GET',
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) return null;
+  const data = await parseJsonSafe<{ hardware?: OptimizerServerHardwareInfo }>(res);
+  return data.hardware ?? null;
 }
 
 export async function apiGetOptimizerStatus(

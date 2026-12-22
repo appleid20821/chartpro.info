@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { Express, Request } from 'express';
 import type { BacktestSettings } from '../types/market.ts';
 import type {
@@ -19,9 +20,20 @@ import {
   runPineBacktestFromColumns,
   type SeriesColumns,
 } from '../lib/pineEngine.ts';
+import { getRuntimePineLibrarySnapshots } from '../lib/pineLibraryRegistry.ts';
 import { TELEGRAM_CHAT_ID_REGEX, TELEGRAM_TOKEN_REGEX } from './alertDispatch.ts';
 import { getApiBaseUrl, getApiSecret } from './apiRegistry.ts';
 import { buildXlsxWorkbook, type XlsxCell } from './xlsxBuilder.ts';
+import {
+  detectServerOptimizerHardware,
+  resolveJobWorkerCount,
+} from './optimizerHardware.ts';
+import type {
+  OptimizerWorkerBatchItem,
+  OptimizerWorkerInitData,
+  OptimizerWorkerOutgoingMsg,
+  WorkerMatchedParam,
+} from './optimizerWorker.ts';
 
 export interface OptimizerMarketInput {
   marketType: 'cex' | 'mexc_futures' | 'tabdeal_futures' | 'hyperliquid_futures' | 'dex' | 'forex';
@@ -151,7 +163,58 @@ interface InternalOptimizerJob {
   allResults: OptimizerTrialResult[];
   bestResult: OptimizerTrialResult | null;
   bestCode: string | null;
+  workerThreadsUsed: number;
+  detectedCpuCores: number;
+  executionMode: 'multi_core' | 'single_core';
+  abortWorkers?: () => void;
   telegramStatus: NonNullable<OptimizerJobStatus['telegramStatus']>;
+}
+
+function packCandlesIntoSharedArrayBuffer(
+  loaded: LoadedOptimizerCandles
+): { sab: SharedArrayBuffer; candleCount: number } | null {
+  if (typeof SharedArrayBuffer !== 'function') return null;
+  const n = loaded.candleCount;
+  if (!Number.isFinite(n) || n < 30) return null;
+
+  const totalBytes = n * 6 * Float64Array.BYTES_PER_ELEMENT;
+  try {
+    const sab = new SharedArrayBuffer(totalBytes);
+    const strideBytes = n * Float64Array.BYTES_PER_ELEMENT;
+    const times = new Float64Array(sab, 0, n);
+    const open = new Float64Array(sab, strideBytes * 1, n);
+    const high = new Float64Array(sab, strideBytes * 2, n);
+    const low = new Float64Array(sab, strideBytes * 3, n);
+    const close = new Float64Array(sab, strideBytes * 4, n);
+    const volume = new Float64Array(sab, strideBytes * 5, n);
+
+    if (loaded.columns) {
+      times.set(loaded.columns.times.subarray(0, n));
+      open.set(loaded.columns.open.subarray(0, n));
+      high.set(loaded.columns.high.subarray(0, n));
+      low.set(loaded.columns.low.subarray(0, n));
+      close.set(loaded.columns.close.subarray(0, n));
+      volume.set(loaded.columns.volume.subarray(0, n));
+      return { sab, candleCount: n };
+    }
+
+    if (loaded.buffer && loaded.buffer.length >= n * 6) {
+      const buf = loaded.buffer;
+      for (let i = 0; i < n; i++) {
+        const off = i * 6;
+        times[i] = buf[off];
+        open[i] = buf[off + 1];
+        high[i] = buf[off + 2];
+        low[i] = buf[off + 3];
+        close[i] = buf[off + 4];
+        volume[i] = buf[off + 5];
+      }
+      return { sab, candleCount: n };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 interface PersistedOptimizerSnapshot {
@@ -537,6 +600,11 @@ export function registerStrategyOptimizerRoutes(
         j.cancelled = true;
         j.status = 'cancelled';
         j.finishedAtMs = j.finishedAtMs ?? now;
+        try {
+          j.abortWorkers?.();
+        } catch {
+          // ignore worker abort errors
+        }
         cancelledCount++;
       }
     }
@@ -635,6 +703,9 @@ export function registerStrategyOptimizerRoutes(
       topResults: sortedTop,
       selectedParamMeta: job.selectedParamMeta,
       totalStoredResults: job.allResults.length,
+      workerThreadsUsed: job.workerThreadsUsed,
+      detectedCpuCores: job.detectedCpuCores,
+      executionMode: job.executionMode,
       telegramStatus: job.telegramStatus,
     };
   };
@@ -659,6 +730,19 @@ export function registerStrategyOptimizerRoutes(
   };
 
   /**
+   * GET /api/optimizer/hardware
+   * Returns auto-detected server CPU cores, cgroup limits, RAM, and recommended parallel worker count.
+   */
+  app.get('/api/optimizer/hardware', async (req, res) => {
+    const canOptimize = await deps.checkFeatureAccess(req, 'strategy_optimizer');
+    if (!canOptimize) {
+      res.status(403).json({ error: 'دسترسی به بهینه‌ساز استراتژی مجاز نیست.', code: 'PREMIUM_REQUIRED' });
+      return;
+    }
+    res.json({ ok: true, hardware: detectServerOptimizerHardware() });
+  });
+
+  /**
    * GET /api/optimizer/latest
    * Reconnects the user to their running or latest completed/stopped background server job
    * even after closing & reopening the browser.
@@ -670,18 +754,19 @@ export function registerStrategyOptimizerRoutes(
       return;
     }
 
+    const hardware = detectServerOptimizerHardware();
     const ownerKey = await deps.resolveOwnerKey(req);
     const latestId = latestJobIdByOwner.get(ownerKey);
     if (latestId) {
       const activeJob = jobs.get(latestId);
       if (activeJob && activeJob.ownerKey === ownerKey) {
-        res.json({ ok: true, job: toPublicStatus(activeJob) });
+        res.json({ ok: true, job: toPublicStatus(activeJob), hardware });
         return;
       }
     }
 
     const persisted = persistedByOwner.get(ownerKey) ?? null;
-    res.json({ ok: true, job: persisted });
+    res.json({ ok: true, job: persisted, hardware });
   });
 
   /**
@@ -740,6 +825,7 @@ export function registerStrategyOptimizerRoutes(
       trials?: number;
       unlimited?: boolean;
       minTrades?: number;
+      workerThreads?: number | 'auto';
       selectedParams?: OptimizerParamInput[];
       telegram?: {
         enabled?: boolean;
@@ -969,11 +1055,21 @@ export function registerStrategyOptimizerRoutes(
       allResults: [],
       bestResult: null,
       bestCode: null,
+      workerThreadsUsed: 1,
+      detectedCpuCores: detectServerOptimizerHardware().effectiveCores,
+      executionMode: 'single_core',
       telegramStatus: {
         enabled: telegramConfig.enabled,
         sent: false,
       },
     };
+
+    const requestedWorkerSetting: number | 'auto' =
+      body.workerThreads === 'auto' || body.workerThreads === undefined || body.workerThreads === null
+        ? 'auto'
+        : Number.isFinite(Number(body.workerThreads)) && Number(body.workerThreads) >= 1
+          ? Math.floor(Number(body.workerThreads))
+          : 'auto';
 
     // Re-ensure no active sibling job exists for this owner after async checks
     cancelAllActiveJobsForOwner(ownerKey);
@@ -983,7 +1079,7 @@ export function registerStrategyOptimizerRoutes(
     schedulePersistOwnerSnapshot(ownerKey, initialPublic);
     res.json({ ok: true, job: initialPublic });
 
-    // Background async optimization loop on the server (keeps running even if browser closes)
+    // Background async optimization loop on the server (auto-scaled multi-core worker_threads + graceful single-core fallback)
     void (async () => {
       try {
         const loaded = await deps.loadCandles(marketInput, interval, requestedCandles, hasPremium);
@@ -1001,101 +1097,309 @@ export function registerStrategyOptimizerRoutes(
           return;
         }
 
+        const recordTrialOutcome = (
+          trialResult: OptimizerTrialResult,
+          patchedCode?: string
+        ) => {
+          job.allResults.push(trialResult);
+          if (job.allResults.length > MAX_STORED_EXCEL_RESULTS) {
+            job.allResults.sort(compareTrials);
+            job.allResults.length = COMPACT_EXCEL_TARGET;
+          }
+          if (!job.bestResult || compareTrials(trialResult, job.bestResult) < 0) {
+            job.bestResult = trialResult;
+            if (patchedCode) {
+              job.bestCode = patchedCode;
+            } else {
+              // Reconstruct code cleanly if worker didn't send it
+              const pineUpdates: Array<{ param: DetectedPineParam; value: number | boolean | string }> = [];
+              for (const mp of matchedParams) {
+                if (!mp.isRisk && mp.detected && mp.id in trialResult.params) {
+                  pineUpdates.push({ param: mp.detected, value: trialResult.params[mp.id] });
+                }
+              }
+              job.bestCode =
+                pineUpdates.length > 0 ? applyPineParametersInCode(script, pineUpdates) : script;
+            }
+            schedulePersistOwnerSnapshot(ownerKey, toPublicStatus(job));
+          }
+        };
+
+        const hw = detectServerOptimizerHardware();
+        job.detectedCpuCores = hw.effectiveCores;
+        let activeRunningCount = 0;
+        for (const j of jobs.values()) {
+          if (j.status === 'running' || j.status === 'fetching') activeRunningCount++;
+        }
+        const plannedWorkers = resolveJobWorkerCount({
+          hardware: hw,
+          totalPlannedTrials,
+          candleCount: loaded.candleCount,
+          activeRunningJobs: activeRunningCount,
+          requestedWorkers: requestedWorkerSetting,
+        });
+
         job.status = 'running';
         job.runStartedAtMs = Date.now();
 
-        for (let idx = 0; idx < totalPlannedTrials; idx++) {
-          if (job.cancelled) {
-            job.status = 'cancelled';
-            job.finishedAtMs = Date.now();
-            return;
+        let ranParallel = false;
+
+        if (plannedWorkers > 1) {
+          const packed = packCandlesIntoSharedArrayBuffer(loaded);
+          if (packed) {
+            const workerMatchedParams: WorkerMatchedParam[] = matchedParams.map((m) => ({
+              id: m.id,
+              isRisk: m.isRisk,
+              detected: m.detected,
+            }));
+            const pineLibraries = getRuntimePineLibrarySnapshots();
+            const batchSize =
+              loaded.candleCount >= 100_000 ? 1 : loaded.candleCount >= 20_000 ? 2 : 4;
+            const workerUrl = new URL('./optimizerWorker.ts', import.meta.url);
+
+            ranParallel = await new Promise<boolean>((resolve) => {
+              const workers: Worker[] = [];
+              let settled = false;
+              let readyCount = 0;
+              let aliveWorkers = 0;
+              let dispatchedCount = 0;
+              const busyWorkerIds = new Set<number>();
+              let startupTimer: NodeJS.Timeout | null = null;
+
+              const cleanupAndResolve = (didRunParallel: boolean) => {
+                if (settled) return;
+                settled = true;
+                if (startupTimer) {
+                  clearTimeout(startupTimer);
+                  startupTimer = null;
+                }
+                job.abortWorkers = undefined;
+                for (const w of workers) {
+                  try {
+                    w.removeAllListeners();
+                    void w.terminate();
+                  } catch {
+                    // ignore terminate errors
+                  }
+                }
+                resolve(didRunParallel);
+              };
+
+              job.abortWorkers = () => {
+                cleanupAndResolve(readyCount > 0);
+              };
+
+              const feedWorker = (w: Worker, wId: number) => {
+                if (settled || job.cancelled) return;
+                if (dispatchedCount >= totalPlannedTrials) {
+                  try {
+                    w.postMessage({ type: 'stop' });
+                  } catch {
+                    // ignore
+                  }
+                  if (busyWorkerIds.size === 0) {
+                    cleanupAndResolve(true);
+                  }
+                  return;
+                }
+
+                const items: OptimizerWorkerBatchItem[] = [];
+                while (items.length < batchSize && dispatchedCount < totalPlannedTrials) {
+                  const combo = sampler.nextCombo();
+                  if (!combo) {
+                    dispatchedCount = totalPlannedTrials;
+                    break;
+                  }
+                  dispatchedCount++;
+                  items.push({ trialIndex: dispatchedCount, combo });
+                }
+
+                if (items.length === 0) {
+                  try {
+                    w.postMessage({ type: 'stop' });
+                  } catch {
+                    // ignore
+                  }
+                  if (busyWorkerIds.size === 0) {
+                    cleanupAndResolve(true);
+                  }
+                  return;
+                }
+
+                busyWorkerIds.add(wId);
+                try {
+                  w.postMessage({ type: 'batch', items });
+                } catch {
+                  busyWorkerIds.delete(wId);
+                }
+              };
+
+              startupTimer = setTimeout(() => {
+                if (!settled && readyCount === 0) {
+                  cleanupAndResolve(false);
+                }
+              }, 4500);
+
+              for (let wIdx = 0; wIdx < plannedWorkers; wIdx++) {
+                const initData: OptimizerWorkerInitData = {
+                  workerId: wIdx,
+                  candleSab: packed.sab,
+                  candleCount: packed.candleCount,
+                  script,
+                  baseSettings,
+                  matchedParams: workerMatchedParams,
+                  objective,
+                  minTrades,
+                  pineLibraries,
+                };
+                try {
+                  const w = new Worker(workerUrl, { workerData: initData });
+                  workers.push(w);
+                  aliveWorkers++;
+
+                  w.on('message', (msg: OptimizerWorkerOutgoingMsg) => {
+                    if (settled) return;
+                    if (msg?.type === 'ready') {
+                      readyCount++;
+                      job.workerThreadsUsed = readyCount;
+                      job.executionMode = readyCount > 1 ? 'multi_core' : 'single_core';
+                      if (readyCount === 1 && startupTimer) {
+                        clearTimeout(startupTimer);
+                        startupTimer = null;
+                      }
+                      feedWorker(w, wIdx);
+                      return;
+                    }
+                    if (msg?.type === 'batch_done' && Array.isArray(msg.outcomes)) {
+                      busyWorkerIds.delete(wIdx);
+                      if (job.cancelled) {
+                        cleanupAndResolve(true);
+                        return;
+                      }
+                      for (const outcome of msg.outcomes) {
+                        if (outcome.result) {
+                          recordTrialOutcome(outcome.result, outcome.patchedCode);
+                        }
+                        job.completedTrials++;
+                      }
+                      if (dispatchedCount >= totalPlannedTrials && busyWorkerIds.size === 0) {
+                        cleanupAndResolve(true);
+                      } else {
+                        feedWorker(w, wIdx);
+                      }
+                    }
+                  });
+
+                  const handleWorkerDown = () => {
+                    busyWorkerIds.delete(wIdx);
+                    aliveWorkers = Math.max(0, aliveWorkers - 1);
+                    if (!settled && (aliveWorkers === 0 || (dispatchedCount >= totalPlannedTrials && busyWorkerIds.size === 0))) {
+                      cleanupAndResolve(readyCount > 0 && job.completedTrials > 0);
+                    }
+                  };
+
+                  w.on('error', handleWorkerDown);
+                  w.on('exit', handleWorkerDown);
+                } catch {
+                  // Worker constructor failed in this runtime; continue / fallback
+                }
+              }
+
+              if (workers.length === 0) {
+                cleanupAndResolve(false);
+              }
+            });
           }
+        }
 
-          const combo = sampler.nextCombo();
-          if (!combo) break;
+        // Single-core inline execution (used when server has 1 core, tiny jobs, or fallback if worker threads unavailable)
+        if (!ranParallel && !job.cancelled) {
+          job.workerThreadsUsed = 1;
+          job.executionMode = 'single_core';
 
-          const pineUpdates: Array<{ param: DetectedPineParam; value: number | boolean | string }> = [];
-          // Unselected stop/risk settings stay strictly locked to baseSettings (last saved settings)
-          const trialSettings: BacktestSettings = { ...baseSettings };
-
-          for (let pIdx = 0; pIdx < matchedParams.length; pIdx++) {
-            const m = matchedParams[pIdx];
-            if (m.isRisk) {
-              applyRiskOverrideToSettings(trialSettings, m.id, combo[pIdx]);
-            } else if (m.detected) {
-              pineUpdates.push({ param: m.detected, value: combo[pIdx] });
+          for (let idx = job.completedTrials; idx < totalPlannedTrials; idx++) {
+            if (job.cancelled) {
+              job.status = 'cancelled';
+              job.finishedAtMs = Date.now();
+              return;
             }
-          }
 
-          const patchedCode =
-            pineUpdates.length > 0 ? applyPineParametersInCode(script, pineUpdates) : script;
+            const combo = sampler.nextCombo();
+            if (!combo) break;
 
-          const bt = loaded.columns
-            ? runPineBacktestFromColumns(patchedCode, loaded.columns, trialSettings, {
-                includePlots: false,
-                includeMarkers: false,
-                maxTrades: 0,
-              })
-            : runPineBacktestFromBuffer(patchedCode, loaded.buffer!, trialSettings, {
-                includePlots: false,
-                includeMarkers: false,
-                maxTrades: 0,
-              });
+            const pineUpdates: Array<{ param: DetectedPineParam; value: number | boolean | string }> = [];
+            // Unselected stop/risk settings stay strictly locked to baseSettings (last saved settings)
+            const trialSettings: BacktestSettings = { ...baseSettings };
 
-          if (!bt.error) {
-            const m = bt.metrics;
-            const paramMap: Record<string, number | boolean | string> = {};
             for (let pIdx = 0; pIdx < matchedParams.length; pIdx++) {
-              paramMap[matchedParams[pIdx].id] = combo[pIdx];
-            }
-            const recoveryFactor =
-              m.maxDrawdown > 0
-                ? roundDecimal(m.netProfit / m.maxDrawdown, 4)
-                : m.netProfit > 0
-                  ? roundDecimal(m.netProfit / Math.max(1, trialSettings.initialCapital * 0.01), 4)
-                  : 0;
-
-            const baseTrial: Omit<OptimizerTrialResult, 'score'> = {
-              trialIndex: idx + 1,
-              params: paramMap,
-              netProfit: roundDecimal(m.netProfit, 2),
-              netProfitPct: roundDecimal(m.netProfitPct, 2),
-              maxDrawdown: roundDecimal(m.maxDrawdown, 2),
-              maxDrawdownPct: roundDecimal(m.maxDrawdownPct, 2),
-              winRate: roundDecimal(m.winRate, 2),
-              profitFactor: Number.isFinite(m.profitFactor) ? roundDecimal(m.profitFactor, 3) : 999,
-              payoffRatio: Number.isFinite(m.payoffRatio) ? roundDecimal(m.payoffRatio, 3) : 0,
-              recoveryFactor,
-              totalTrades: m.totalTrades,
-              winningTrades: m.winningTrades,
-              losingTrades: m.losingTrades,
-              grossProfit: roundDecimal(m.grossProfit, 2),
-              grossLoss: roundDecimal(m.grossLoss, 2),
-            };
-            const trialResult: OptimizerTrialResult = {
-              ...baseTrial,
-              score: computeTrialScore(baseTrial, objective, minTrades),
-            };
-
-            job.allResults.push(trialResult);
-            if (job.allResults.length > MAX_STORED_EXCEL_RESULTS) {
-              job.allResults.sort(compareTrials);
-              job.allResults.length = COMPACT_EXCEL_TARGET;
+              const m = matchedParams[pIdx];
+              if (m.isRisk) {
+                applyRiskOverrideToSettings(trialSettings, m.id, combo[pIdx]);
+              } else if (m.detected) {
+                pineUpdates.push({ param: m.detected, value: combo[pIdx] });
+              }
             }
 
-            if (!job.bestResult || compareTrials(trialResult, job.bestResult) < 0) {
-              job.bestResult = trialResult;
-              job.bestCode = patchedCode;
-              schedulePersistOwnerSnapshot(ownerKey, toPublicStatus(job));
+            const patchedCode =
+              pineUpdates.length > 0 ? applyPineParametersInCode(script, pineUpdates) : script;
+
+            const bt = loaded.columns
+              ? runPineBacktestFromColumns(patchedCode, loaded.columns, trialSettings, {
+                  includePlots: false,
+                  includeMarkers: false,
+                  maxTrades: 0,
+                })
+              : runPineBacktestFromBuffer(patchedCode, loaded.buffer!, trialSettings, {
+                  includePlots: false,
+                  includeMarkers: false,
+                  maxTrades: 0,
+                });
+
+            if (!bt.error) {
+              const m = bt.metrics;
+              const paramMap: Record<string, number | boolean | string> = {};
+              for (let pIdx = 0; pIdx < matchedParams.length; pIdx++) {
+                paramMap[matchedParams[pIdx].id] = combo[pIdx];
+              }
+              const recoveryFactor =
+                m.maxDrawdown > 0
+                  ? roundDecimal(m.netProfit / m.maxDrawdown, 4)
+                  : m.netProfit > 0
+                    ? roundDecimal(m.netProfit / Math.max(1, trialSettings.initialCapital * 0.01), 4)
+                    : 0;
+
+              const baseTrial: Omit<OptimizerTrialResult, 'score'> = {
+                trialIndex: idx + 1,
+                params: paramMap,
+                netProfit: roundDecimal(m.netProfit, 2),
+                netProfitPct: roundDecimal(m.netProfitPct, 2),
+                maxDrawdown: roundDecimal(m.maxDrawdown, 2),
+                maxDrawdownPct: roundDecimal(m.maxDrawdownPct, 2),
+                winRate: roundDecimal(m.winRate, 2),
+                profitFactor: Number.isFinite(m.profitFactor) ? roundDecimal(m.profitFactor, 3) : 999,
+                payoffRatio: Number.isFinite(m.payoffRatio) ? roundDecimal(m.payoffRatio, 3) : 0,
+                recoveryFactor,
+                totalTrades: m.totalTrades,
+                winningTrades: m.winningTrades,
+                losingTrades: m.losingTrades,
+                grossProfit: roundDecimal(m.grossProfit, 2),
+                grossLoss: roundDecimal(m.grossLoss, 2),
+              };
+              const trialResult: OptimizerTrialResult = {
+                ...baseTrial,
+                score: computeTrialScore(baseTrial, objective, minTrades),
+              };
+
+              recordTrialOutcome(trialResult, patchedCode);
             }
-          }
 
-          job.completedTrials = idx + 1;
+            job.completedTrials = idx + 1;
 
-          // Yield frequently so server stays responsive for live charts, WS, and HTTP requests
-          const yieldEvery = job.candleCount > 100_000 ? 1 : 2;
-          if ((idx + 1) % yieldEvery === 0) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
+            // Yield frequently so server stays responsive for live charts, WS, and HTTP requests
+            const yieldEvery = job.candleCount > 100_000 ? 1 : 2;
+            if ((idx + 1) % yieldEvery === 0) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
           }
         }
 
@@ -1216,6 +1520,11 @@ export function registerStrategyOptimizerRoutes(
     }
 
     job.cancelled = true;
+    try {
+      job.abortWorkers?.();
+    } catch {
+      // ignore
+    }
     if (job.status === 'fetching' || job.status === 'running') {
       job.status = 'cancelled';
       job.finishedAtMs = Date.now();

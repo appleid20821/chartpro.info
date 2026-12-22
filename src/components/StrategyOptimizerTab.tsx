@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   Check,
   Clock,
+  Cpu,
   Crown,
   Download,
   Gauge,
@@ -24,6 +25,7 @@ import type {
   OptimizerJobStatus,
   OptimizerObjective,
   OptimizerParamInput,
+  OptimizerServerHardwareInfo,
   OptimizerTrialResult,
 } from '../types/access';
 import type { AlertChannelsConfig } from '../lib/priceAlerts';
@@ -37,6 +39,7 @@ import {
   apiCancelOptimizer,
   apiDownloadOptimizerExcel,
   apiGetLatestOptimizerJob,
+  apiGetOptimizerHardware,
   apiGetOptimizerStatus,
   apiStartStrategyOptimizer,
 } from '../lib/accessApi';
@@ -644,13 +647,21 @@ export function StrategyOptimizerTab({
     [optimizableParams, scopedStorageKey, strategyName]
   );
 
-  // Auto-reconnect on mount to any running or latest finished server job (survives browser close)
+  const [serverHardware, setServerHardware] = useState<OptimizerServerHardwareInfo | null>(null);
+  const [workerThreadsMode, setWorkerThreadsMode] = useState<'auto' | number>('auto');
+
+  // Auto-reconnect on mount to any running or latest finished server job + read server CPU cores
   useEffect(() => {
     let cancelled = false;
     const reconnect = async () => {
       try {
-        const latest = await apiGetLatestOptimizerJob(walletAddress, tabScopeId);
-        if (cancelled || !latest) return;
+        const [latest, hw] = await Promise.all([
+          apiGetLatestOptimizerJob(walletAddress, tabScopeId),
+          apiGetOptimizerHardware(walletAddress, tabScopeId),
+        ]);
+        if (cancelled) return;
+        if (hw) setServerHardware(hw);
+        if (!latest) return;
         setJob((prev) => {
           if (prev && prev.jobId === latest.jobId && prev.completedTrials >= latest.completedTrials && prev.status === latest.status) {
             return prev;
@@ -983,6 +994,7 @@ export function StrategyOptimizerTab({
           unlimited: unlimitedTrials,
           trials: unlimitedTrials ? 0 : Math.max(1, Math.floor(trials) || 100),
           minTrades: Math.max(0, Math.min(500, Math.floor(minTrades) || 0)),
+          workerThreads: workerThreadsMode,
           selectedParams: selectedSpecs,
           telegram: notifyTelegram
             ? {
@@ -1582,6 +1594,50 @@ export function StrategyOptimizerTab({
         )}
       </div>
 
+      {/* Server Multi-Core Auto-Tuning Bar */}
+      {serverHardware && (
+        <div className={`rounded-lg border px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 ${cardClass}`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold flex items-center gap-1.5 flex-wrap">
+                <span>پردازش موازی سرور (چندهسته‌ای)</span>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[9.5px] font-semibold">
+                  {serverHardware.effectiveCores} هسته CPU · {(serverHardware.totalMemoryMb / 1024).toFixed(1)} GB رم
+                </span>
+              </div>
+              <div className="text-[9.5px] text-slate-500 dark:text-slate-400 truncate">
+                {serverHardware.recommendedWorkers > 1
+                  ? `تنظیم خودکار: ${serverHardware.recommendedWorkers} هسته هم‌زمان با حافظه اشتراکی`
+                  : 'این سرور ۱ هسته فعال دارد (حالت تک‌هسته‌ای خودکار)'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[10px] text-slate-500 dark:text-slate-400">هسته‌ها:</span>
+            <select
+              disabled={isRunning}
+              value={workerThreadsMode === 'auto' ? 'auto' : String(workerThreadsMode)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setWorkerThreadsMode(v === 'auto' ? 'auto' : Math.max(1, Number(v) || 1));
+              }}
+              className={`px-2 py-1 rounded border text-[10.5px] font-semibold outline-none ${inputClass}`}
+            >
+              <option value="auto">
+                خودکار ({serverHardware.recommendedWorkers} هسته)
+              </option>
+              {Array.from({ length: serverHardware.maxWorkers }, (_, idx) => idx + 1).map((n) => (
+                <option key={n} value={String(n)}>
+                  {n} هسته{n === serverHardware.recommendedWorkers ? ' (پیشنهادی)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+
       {/* Action Buttons + Live Total Combinations Counter */}
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -1748,6 +1804,7 @@ export function StrategyOptimizerTab({
                 </span>
                 <span dir="ltr" className="font-mono-num font-bold">
                   {job.trialsPerSec > 0 ? `${job.trialsPerSec.toFixed(1)}/s` : '...'}
+                  {job.workerThreadsUsed && job.workerThreadsUsed > 1 ? ` · ${job.workerThreadsUsed}c` : ''}
                 </span>
               </div>
             </div>
@@ -1755,7 +1812,9 @@ export function StrategyOptimizerTab({
 
           {isRunning && (
             <p className="text-[10px] text-slate-500 dark:text-slate-400">
-              حتی اگر مرورگر را ببندید، بهینه‌سازی روی سرور ادامه می‌یابد و در بازگشت بعدی یا هنگام توقف، بهترین حالت خودکار اعمال می‌شود.
+              {job.workerThreadsUsed && job.workerThreadsUsed > 1
+                ? `در حال پردازش موازی روی ${job.workerThreadsUsed} هسته از ${job.detectedCpuCores ?? job.workerThreadsUsed} هسته سرور — حتی اگر مرورگر را ببندید، بهینه‌سازی ادامه می‌یابد.`
+                : 'حتی اگر مرورگر را ببندید، بهینه‌سازی روی سرور ادامه می‌یابد و در بازگشت بعدی یا هنگام توقف، بهترین حالت خودکار اعمال می‌شود.'}
             </p>
           )}
 

@@ -346,3 +346,26 @@ export function getRegisteredPineLibraryCount(): number {
   }
   return unique.size;
 }
+
+export function getRuntimePineLibrarySnapshots(): PineLibraryRecord[] {
+  const seen = new Set<string>();
+  const out: PineLibraryRecord[] = [];
+  for (const lib of runtimeLibraries.values()) {
+    if (seen.has(lib.id)) continue;
+    seen.add(lib.id);
+    out.push({
+      id: lib.id,
+      importPath: lib.importPath,
+      name: lib.name,
+      description: '',
+      pineVersion: 5,
+      author: '',
+      code: lib.code,
+      enabled: lib.enabled,
+      createdAtMs: 0,
+      updatedAtMs: 0,
+    });
+  }
+  return out;
+}
+
