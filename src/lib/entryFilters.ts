@@ -3,6 +3,7 @@ import type {
   BacktestSettings,
   EntryFiltersConfig,
   PostSlCooldownFilter,
+  PostWinAlertSkipFilter,
   SessionTimeFilter,
   TrendAdxFilter,
   VolumeRatioFilter,
@@ -10,6 +11,7 @@ import type {
 
 export interface NormalizedEntryFiltersConfig {
   postSlCooldown: PostSlCooldownFilter;
+  postWinAlertSkip: PostWinAlertSkipFilter;
   atrVolatility: AtrVolatilityFilter;
   volumeRatio: VolumeRatioFilter;
   sessionTime: SessionTimeFilter;
@@ -21,6 +23,11 @@ export const DEFAULT_ENTRY_FILTERS: NormalizedEntryFiltersConfig = {
     enabled: false,
     consecutiveSlCount: 1,
     cooldownBars: 4,
+  },
+  postWinAlertSkip: {
+    enabled: false,
+    minProfitPct: 2,
+    skipTradesCount: 1,
   },
   atrVolatility: {
     enabled: false,
@@ -78,6 +85,7 @@ export function normalizeEntryFilters(
   const fb = (fallback && typeof fallback === 'object' ? fallback : {}) as Record<string, unknown>;
 
   const rawCd = (src.postSlCooldown ?? fb.postSlCooldown ?? {}) as Record<string, unknown>;
+  const rawWinSkip = (src.postWinAlertSkip ?? fb.postWinAlertSkip ?? {}) as Record<string, unknown>;
   const rawAtr = (src.atrVolatility ?? fb.atrVolatility ?? {}) as Record<string, unknown>;
   const rawVol = (src.volumeRatio ?? fb.volumeRatio ?? {}) as Record<string, unknown>;
   const rawSess = (src.sessionTime ?? fb.sessionTime ?? {}) as Record<string, unknown>;
@@ -91,6 +99,15 @@ export function normalizeEntryFilters(
       ),
       cooldownBars: Math.round(
         clampNum(rawCd.cooldownBars, 1, 200, DEFAULT_ENTRY_FILTERS.postSlCooldown.cooldownBars)
+      ),
+    },
+    postWinAlertSkip: {
+      enabled: Boolean(rawWinSkip.enabled),
+      minProfitPct: Math.round(
+        clampNum(rawWinSkip.minProfitPct, 0.1, 1000, DEFAULT_ENTRY_FILTERS.postWinAlertSkip.minProfitPct) * 100
+      ) / 100,
+      skipTradesCount: Math.round(
+        clampNum(rawWinSkip.skipTradesCount, 1, 50, DEFAULT_ENTRY_FILTERS.postWinAlertSkip.skipTradesCount)
       ),
     },
     atrVolatility: {
@@ -140,6 +157,7 @@ export function countActiveEntryFilters(
   const f = normalizeEntryFilters(settings?.entryFilters);
   let count = 0;
   if (f.postSlCooldown.enabled) count++;
+  if (f.postWinAlertSkip.enabled) count++;
   if (f.atrVolatility.enabled && (f.atrVolatility.minAtrPct > 0 || f.atrVolatility.maxAtrPct > 0)) count++;
   if (f.volumeRatio.enabled && (f.volumeRatio.minRatio > 0 || f.volumeRatio.maxRatio > 0)) count++;
   if (f.sessionTime.enabled && (f.sessionTime.hoursUtc.length > 0 || f.sessionTime.daysUtc.length > 0)) count++;
@@ -160,6 +178,9 @@ export function formatEntryFiltersSummaryEn(
 
   if (f.postSlCooldown.enabled) {
     tags.push(`Cooldown(${f.postSlCooldown.consecutiveSlCount}SL→${f.postSlCooldown.cooldownBars}b)`);
+  }
+  if (f.postWinAlertSkip.enabled) {
+    tags.push(`WinSkip(≥${f.postWinAlertSkip.minProfitPct}%→${f.postWinAlertSkip.skipTradesCount}t)`);
   }
   if (f.atrVolatility.enabled && (f.atrVolatility.minAtrPct > 0 || f.atrVolatility.maxAtrPct > 0)) {
     const bounds = [
@@ -214,6 +235,11 @@ export function formatEntryFiltersSummaryFa(
       `کول‌داون ${f.postSlCooldown.cooldownBars} کندل بعد از ${f.postSlCooldown.consecutiveSlCount} استاپ‌لاس`
     );
   }
+  if (f.postWinAlertSkip.enabled) {
+    items.push(
+      `اسکیپ آلارم ${f.postWinAlertSkip.skipTradesCount} معامله بعدی بعد از سود ≥${f.postWinAlertSkip.minProfitPct}%`
+    );
+  }
   if (f.atrVolatility.enabled && (f.atrVolatility.minAtrPct > 0 || f.atrVolatility.maxAtrPct > 0)) {
     const parts = [
       f.atrVolatility.minAtrPct > 0 ? `حداقل ${f.atrVolatility.minAtrPct}%` : '',
@@ -264,6 +290,9 @@ export function serializeEntryFiltersSig(
     f.postSlCooldown.enabled
       ? `cd:${f.postSlCooldown.consecutiveSlCount}/${f.postSlCooldown.cooldownBars}`
       : 'cd:0',
+    f.postWinAlertSkip.enabled
+      ? `ws:${f.postWinAlertSkip.minProfitPct}/${f.postWinAlertSkip.skipTradesCount}`
+      : 'ws:0',
     f.atrVolatility.enabled
       ? `atr:${f.atrVolatility.period}/${f.atrVolatility.minAtrPct}/${f.atrVolatility.maxAtrPct}`
       : 'atr:0',

@@ -2147,43 +2147,96 @@ export function FloatingPineStrategyModal({
                     { id: 'long_only', label: 'فقط لانگ (Long)' },
                     { id: 'short_only', label: 'فقط شورت (Short)' },
                   ];
+                  const isSingleDir = activeDir === 'long_only' || activeDir === 'short_only';
+                  const ignoreOpp = Boolean(settings.ignoreOppositeSignalExit);
                   return (
-                    <div className="grid grid-cols-3 gap-1">
-                      {options.map((opt) => {
-                        const selected = activeDir === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() =>
-                              onSettingsChange({
-                                ...settings,
-                                tradeDirection: opt.id,
-                                allowShort: opt.id !== 'long_only',
-                              })
-                            }
-                            className={`py-1.5 px-1.5 rounded-md border text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                              selected
-                                ? opt.id === 'long_only'
-                                  ? isDark
-                                    ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-300'
-                                    : 'border-emerald-500 bg-emerald-50 text-emerald-800'
-                                  : opt.id === 'short_only'
+                    <div className="space-y-1.5">
+                      <div className="grid grid-cols-3 gap-1">
+                        {options.map((opt) => {
+                          const selected = activeDir === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                onSettingsChange({
+                                  ...settings,
+                                  tradeDirection: opt.id,
+                                  allowShort: opt.id !== 'long_only',
+                                })
+                              }
+                              className={`py-1.5 px-1.5 rounded-md border text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                selected
+                                  ? opt.id === 'long_only'
                                     ? isDark
-                                      ? 'border-rose-400/80 bg-rose-500/15 text-rose-300'
-                                      : 'border-rose-500 bg-rose-50 text-rose-800'
-                                    : isDark
-                                      ? 'border-blue-400/80 bg-blue-500/15 text-blue-300'
-                                      : 'border-blue-500 bg-blue-50 text-blue-800'
-                                : isDark
-                                  ? 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
-                                  : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
+                                      ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-300'
+                                      : 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                                    : opt.id === 'short_only'
+                                      ? isDark
+                                        ? 'border-rose-400/80 bg-rose-500/15 text-rose-300'
+                                        : 'border-rose-500 bg-rose-50 text-rose-800'
+                                      : isDark
+                                        ? 'border-blue-400/80 bg-blue-500/15 text-blue-300'
+                                        : 'border-blue-500 bg-blue-50 text-blue-800'
+                                  : isDark
+                                    ? 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSettingsChange({
+                            ...settings,
+                            ignoreOppositeSignalExit: !ignoreOpp,
+                          })
+                        }
+                        title="وقتی روی «فقط لانگ» یا «فقط شورت» هستید، با آمدن سیگنال خلاف جهت پوزیشن بسته نشود و فقط با استاپ/تریل/حد سود خارج شود"
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                          ignoreOpp
+                            ? isSingleDir
+                              ? isDark
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300'
+                                : 'border-cyan-500 bg-cyan-50 text-cyan-800'
+                              : isDark
+                                ? 'border-cyan-500/35 bg-cyan-500/5 text-cyan-300/80'
+                                : 'border-cyan-400/60 bg-cyan-50/60 text-cyan-700'
+                            : isDark
+                              ? 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-cyan-500/40'
+                              : 'border-slate-300 bg-white text-slate-700 hover:border-cyan-500/40'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-right">
+                          <Shield className="w-3.5 h-3.5 shrink-0" />
+                          <span>عدم خروج با سیگنال برعکس (فقط لانگ/شورت)</span>
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                            ignoreOpp
+                              ? 'bg-cyan-500 text-slate-950'
+                              : isDark
+                                ? 'bg-slate-800 text-slate-400'
+                                : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {ignoreOpp ? 'فعال' : 'خاموش'}
+                        </span>
+                      </button>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        {ignoreOpp
+                          ? activeDir === 'long_only'
+                            ? 'فعال: در حالت فقط لانگ، سیگنال شورت پوزیشن باز را نمی‌بندد (خروج فقط با استاپ، تریل یا حد سود).'
+                            : activeDir === 'short_only'
+                              ? 'فعال: در حالت فقط شورت، سیگنال لانگ پوزیشن باز را نمی‌بندد (خروج فقط با استاپ، تریل یا حد سود).'
+                              : 'فعال شده است؛ به محض انتخاب «فقط لانگ» یا «فقط شورت» اعمال می‌شود.'
+                          : 'خاموش: در حالت فقط لانگ/شورت، سیگنال برعکس باعث خروج (Exit) از پوزیشن می‌شود.'}
+                      </p>
                     </div>
                   );
                 })()}

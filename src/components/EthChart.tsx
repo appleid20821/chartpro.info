@@ -41,6 +41,11 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import {
+  findSyncedCandleAtTime,
+  publishSyncedCrosshair,
+  subscribeSyncedCrosshair,
+} from '../lib/multiChartCrosshairSync';
 import type {
   Candle,
   ChartMarker,
@@ -147,6 +152,9 @@ interface EthChartProps {
   bidPrice?: number | null;
   askPrice?: number | null;
   showBidAsk?: boolean;
+  crosshairSyncScope?: string;
+  crosshairSyncSourceId?: string;
+  syncCrosshair?: boolean;
 }
 
 interface HoverOhlc {
@@ -538,6 +546,9 @@ export function EthChart({
   bidPrice = null,
   askPrice = null,
   showBidAsk = false,
+  crosshairSyncScope,
+  crosshairSyncSourceId,
+  syncCrosshair = true,
 }: EthChartProps) {
   const activeStyle = chartStyle ?? DEFAULT_CHART_STYLE;
   const activeStyleRef = useRef<ChartStyleConfig>(activeStyle);
@@ -1058,6 +1069,110 @@ export function EthChart({
       setCandleSeriesInstance(null);
     };
   }, [scheduleViewportTick]);
+
+  // Synchronize TradingView-style crosshair with other multi-chart panes when mounted inside a multi-chart grid
+  const syncCrosshairRef = useRef<boolean>(syncCrosshair);
+  syncCrosshairRef.current = syncCrosshair;
+  const isApplyingRemoteCrosshairRef = useRef<boolean>(false);
+  const lastPublishedCrosshairTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    const cs = candleSeriesRef.current;
+    const el = containerRef.current;
+    if (!chart || !cs || !el || !crosshairSyncScope) return;
+
+    const sourceId = crosshairSyncSourceId || 'eth-main';
+
+    const handleLocalCrosshairMove = (param: {
+      point?: { x: number; y: number };
+      time?: Time;
+    }) => {
+      if (!syncCrosshairRef.current || isApplyingRemoteCrosshairRef.current) return;
+
+      if (!param.point || param.point.x < 0 || param.point.y < 0) {
+        if (lastPublishedCrosshairTimeRef.current !== null) {
+          lastPublishedCrosshairTimeRef.current = null;
+          publishSyncedCrosshair({ scopeKey: crosshairSyncScope, sourceId, time: null });
+        }
+        return;
+      }
+
+      let hoveredTime: number | null =
+        typeof param.time === 'number' && Number.isFinite(param.time) ? param.time : null;
+
+      if (hoveredTime === null) {
+        const coordTime = chart.timeScale().coordinateToTime(param.point.x);
+        if (typeof coordTime === 'number' && Number.isFinite(coordTime)) {
+          hoveredTime = coordTime;
+        } else {
+          const logical = chart.timeScale().coordinateToLogical(param.point.x);
+          const list = focusCandlesRef.current;
+          if (logical !== null && Number.isFinite(logical) && list.length > 0) {
+            const idx = Math.max(0, Math.min(list.length - 1, Math.round(logical)));
+            hoveredTime = list[idx].time;
+          }
+        }
+      }
+
+      if (hoveredTime !== lastPublishedCrosshairTimeRef.current) {
+        lastPublishedCrosshairTimeRef.current = hoveredTime;
+        publishSyncedCrosshair({ scopeKey: crosshairSyncScope, sourceId, time: hoveredTime });
+      }
+    };
+
+    const handleMouseLeave = () => {
+      if (!syncCrosshairRef.current) return;
+      if (lastPublishedCrosshairTimeRef.current !== null) {
+        lastPublishedCrosshairTimeRef.current = null;
+        publishSyncedCrosshair({ scopeKey: crosshairSyncScope, sourceId, time: null });
+      }
+    };
+
+    chart.subscribeCrosshairMove(handleLocalCrosshairMove);
+    el.addEventListener('mouseleave', handleMouseLeave);
+
+    const unsubscribeRemote = subscribeSyncedCrosshair(crosshairSyncScope, (evt) => {
+      if (evt.sourceId === sourceId || !syncCrosshairRef.current) return;
+      isApplyingRemoteCrosshairRef.current = true;
+      try {
+        if (evt.time === null) {
+          chart.clearCrosshairPosition();
+        } else {
+          const matched = findSyncedCandleAtTime(focusCandlesRef.current, evt.time);
+          if (matched) {
+            chart.setCrosshairPosition(matched.close, matched.time as UTCTimestamp, cs);
+          } else {
+            chart.clearCrosshairPosition();
+          }
+        }
+      } catch {
+        // ignore
+      } finally {
+        isApplyingRemoteCrosshairRef.current = false;
+      }
+    });
+
+    return () => {
+      unsubscribeRemote();
+      el.removeEventListener('mouseleave', handleMouseLeave);
+      try {
+        chart.unsubscribeCrosshairMove(handleLocalCrosshairMove);
+      } catch {
+        // ignore
+      }
+    };
+  }, [crosshairSyncScope, crosshairSyncSourceId, chartInstance, candleSeriesInstance]);
+
+  useEffect(() => {
+    if (!syncCrosshair && chartRef.current) {
+      try {
+        chartRef.current.clearCrosshairPosition();
+      } catch {
+        // ignore
+      }
+    }
+  }, [syncCrosshair]);
 
   // Update theme & user custom chart appearance without recreating chart
   useEffect(() => {
@@ -1862,6 +1977,7 @@ export function EthChart({
     }
 
     const inferKind = (m: ChartMarker): ChartMarkerKind => {
+      if (m.alertSkipped || m.kind === 'alertSkipped') return 'alertSkipped';
       if (m.kind) return m.kind;
       if (m.shape === 'arrowUp') return 'longEntry';
       if (m.shape === 'arrowDown') return 'shortEntry';
@@ -1873,7 +1989,10 @@ export function EthChart({
       return 'signalExit';
     };
 
-    const resolveVisual = (kind: ChartMarkerKind): { color: string; shape: SeriesMarker<Time>['shape'] } => {
+    const resolveVisual = (
+      kind: ChartMarkerKind,
+      fallbackShape: SeriesMarker<Time>['shape']
+    ): { color: string; shape: SeriesMarker<Time>['shape'] } => {
       switch (kind) {
         case 'longEntry':
           return { color: activeStyle.longEntryColor, shape: activeStyle.longEntryShape };
@@ -1887,6 +2006,8 @@ export function EthChart({
           return { color: activeStyle.slExitColor, shape: activeStyle.slExitShape };
         case 'liquidation':
           return { color: '#EF4444', shape: 'square' };
+        case 'alertSkipped':
+          return { color: '#A78BFA', shape: fallbackShape };
         case 'signalExit':
         default:
           return { color: activeStyle.signalExitColor, shape: activeStyle.signalExitShape };
@@ -1900,7 +2021,7 @@ export function EthChart({
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
       if (m.time >= minTime && m.time <= maxTime) {
-        const vis = resolveVisual(inferKind(m));
+        const vis = resolveVisual(inferKind(m), m.shape);
         formatted.push({
           time: m.time as UTCTimestamp,
           position: m.position,

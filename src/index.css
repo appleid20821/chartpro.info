@@ -225,7 +225,28 @@ html[data-site-layout='compact_focus'] .ws-main-toolbar {
   animation: vip-gold-shimmer 2.8s linear infinite;
 }
 
+/* Thin blinking signal border frame for multi-chart tiles on new entry/exit signals */
+@keyframes multi-chart-signal-blink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.06;
+  }
+}
+
+.multi-chart-signal-flash-border {
+  animation-name: multi-chart-signal-blink;
+  animation-duration: var(--signal-flash-duration, 1.25s);
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .multi-chart-signal-flash-border {
+    animation: none !important;
+    opacity: 0.92;
+  }
   .vip-gold-text,
   .chat-emoji-bounce,
   .chat-emoji-wiggle,

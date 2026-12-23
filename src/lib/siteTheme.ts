@@ -28,10 +28,24 @@ export interface SiteLayoutDefinition {
   subtitle: string;
 }
 
+export type SignalBorderSpeed = 'slow' | 'normal' | 'fast';
+
 export interface SiteAppearanceConfig {
   themeId: SiteThemeId;
   layoutId: SiteLayoutId;
+  multiChartSignalBorderAlert?: boolean;
+  multiChartSignalBorderColor?: string;
+  multiChartSignalBorderSpeed?: SignalBorderSpeed;
 }
+
+export const SIGNAL_BORDER_COLOR_PRESETS: Array<{ label: string; value: string }> = [
+  { label: 'زرد کمرنگ (پیش‌فرض)', value: '#FDE68A' },
+  { label: 'طلایی ملایم', value: '#FBBF24' },
+  { label: 'سبز نعنایی', value: '#6EE7B7' },
+  { label: 'آبی یخی', value: '#7DD3FC' },
+  { label: 'نارنجی روشن', value: '#FDBA74' },
+  { label: 'صورتی مرجانی', value: '#FDA4AF' },
+];
 
 export const SITE_THEMES: SiteThemeDefinition[] = [
   {
@@ -140,10 +154,42 @@ export const SITE_LAYOUTS: SiteLayoutDefinition[] = [
 export const DEFAULT_SITE_APPEARANCE: SiteAppearanceConfig = {
   themeId: 'midnight',
   layoutId: 'split_left',
+  multiChartSignalBorderAlert: true,
+  multiChartSignalBorderColor: '#FDE68A',
+  multiChartSignalBorderSpeed: 'normal',
 };
 
 const STORAGE_KEY = 'ethlab_site_appearance_v3';
 const LEGACY_KEYS = ['ethlab_site_appearance_v2', 'ethlab_site_appearance_v1'];
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function sanitizeSignalBorderFields(
+  parsed: Partial<SiteAppearanceConfig>
+): Pick<
+  SiteAppearanceConfig,
+  'multiChartSignalBorderAlert' | 'multiChartSignalBorderColor' | 'multiChartSignalBorderSpeed'
+> {
+  const multiChartSignalBorderAlert =
+    typeof parsed.multiChartSignalBorderAlert === 'boolean'
+      ? parsed.multiChartSignalBorderAlert
+      : true;
+  const multiChartSignalBorderColor =
+    typeof parsed.multiChartSignalBorderColor === 'string' &&
+    HEX_COLOR_RE.test(parsed.multiChartSignalBorderColor.trim())
+      ? parsed.multiChartSignalBorderColor.trim().toUpperCase()
+      : '#FDE68A';
+  const multiChartSignalBorderSpeed: SignalBorderSpeed =
+    parsed.multiChartSignalBorderSpeed === 'slow' ||
+    parsed.multiChartSignalBorderSpeed === 'normal' ||
+    parsed.multiChartSignalBorderSpeed === 'fast'
+      ? parsed.multiChartSignalBorderSpeed
+      : 'normal';
+  return {
+    multiChartSignalBorderAlert,
+    multiChartSignalBorderColor,
+    multiChartSignalBorderSpeed,
+  };
+}
 
 export function getSiteThemeById(themeId: SiteThemeId): SiteThemeDefinition {
   return SITE_THEMES.find((t) => t.id === themeId) ?? SITE_THEMES[0];
@@ -160,7 +206,11 @@ export function loadSiteAppearance(): SiteAppearanceConfig {
       const validLayout = SITE_LAYOUTS.some((l) => l.id === parsed.layoutId)
         ? (parsed.layoutId as SiteLayoutId)
         : DEFAULT_SITE_APPEARANCE.layoutId;
-      return { themeId: validTheme, layoutId: validLayout };
+      return {
+        themeId: validTheme,
+        layoutId: validLayout,
+        ...sanitizeSignalBorderFields(parsed),
+      };
     }
     for (const legacyKey of LEGACY_KEYS) {
       const legacyRaw = window.localStorage.getItem(legacyKey);
@@ -169,7 +219,11 @@ export function loadSiteAppearance(): SiteAppearanceConfig {
         const validTheme = SITE_THEMES.some((t) => t.id === legacyParsed.themeId)
           ? (legacyParsed.themeId as SiteThemeId)
           : DEFAULT_SITE_APPEARANCE.themeId;
-        return { themeId: validTheme, layoutId: DEFAULT_SITE_APPEARANCE.layoutId };
+        return {
+          ...DEFAULT_SITE_APPEARANCE,
+          themeId: validTheme,
+          layoutId: DEFAULT_SITE_APPEARANCE.layoutId,
+        };
       }
     }
     return DEFAULT_SITE_APPEARANCE;

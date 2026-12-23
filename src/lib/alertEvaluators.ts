@@ -438,6 +438,7 @@ export function evaluatePineAlert(params: {
   const collectRiskExitsOnBar = (bar: Candle, maxConfirmedEntryTime?: number) => {
     for (let i = bt.trades.length - 1; i >= 0; i--) {
       const tr = bt.trades[i];
+      if (tr.alertSkipped) continue;
       if (
         tr.exitTime === bar.time &&
         isIntrabarRiskExitReason(tr.exitReason) &&
@@ -446,7 +447,11 @@ export function evaluatePineAlert(params: {
         if (!matchesExitForDirection(tr.direction)) continue;
         const sigType: 'buy' | 'sell' = tr.direction === 'long' ? 'sell' : 'buy';
         const exactPrice =
-          Number.isFinite(tr.exitPrice) && tr.exitPrice > 0 ? tr.exitPrice : bar.close;
+          typeof tr.riskLevelPrice === 'number' && Number.isFinite(tr.riskLevelPrice) && tr.riskLevelPrice > 0
+            ? tr.riskLevelPrice
+            : Number.isFinite(tr.exitPrice) && tr.exitPrice > 0
+              ? tr.exitPrice
+              : bar.close;
         const shortTag = getExitShortTag(tr.exitReason);
         const posLabel = tr.direction === 'long' ? 'Long' : 'Short';
         // Key tied to the trade's entryTime so a real-time liveRiskLevels trigger on bar N
@@ -495,10 +500,15 @@ export function evaluatePineAlert(params: {
   let detectedEntry: 'buy' | 'sell' | null = null;
   let detectedEntryPrice: number | null = null;
   let markerLabel = '';
+  let entryAlertSkipped = false;
 
   for (let i = 0; i < bt.trades.length; i++) {
     const tr = bt.trades[i];
     if (tr.entryTime === closedBar.time) {
+      if (tr.alertSkipped) {
+        entryAlertSkipped = true;
+        break;
+      }
       detectedEntry = tr.direction === 'long' ? 'buy' : 'sell';
       detectedEntryPrice = Number.isFinite(tr.entryPrice) && tr.entryPrice > 0 ? tr.entryPrice : null;
       markerLabel = tr.direction === 'long' ? 'Long' : 'Short';
@@ -506,21 +516,26 @@ export function evaluatePineAlert(params: {
     }
   }
 
-  if (!detectedEntry && bt.liveRiskLevels && bt.liveRiskLevels.entryTime === closedBar.time) {
-    detectedEntry = bt.liveRiskLevels.direction === 'long' ? 'buy' : 'sell';
-    detectedEntryPrice =
-      Number.isFinite(bt.liveRiskLevels.entryPrice) && bt.liveRiskLevels.entryPrice > 0
-        ? bt.liveRiskLevels.entryPrice
-        : null;
-    markerLabel = bt.liveRiskLevels.direction === 'long' ? 'Long' : 'Short';
+  if (!detectedEntry && !entryAlertSkipped && bt.liveRiskLevels && bt.liveRiskLevels.entryTime === closedBar.time) {
+    if (bt.liveRiskLevels.alertSkipped) {
+      entryAlertSkipped = true;
+    } else {
+      detectedEntry = bt.liveRiskLevels.direction === 'long' ? 'buy' : 'sell';
+      detectedEntryPrice =
+        Number.isFinite(bt.liveRiskLevels.entryPrice) && bt.liveRiskLevels.entryPrice > 0
+          ? bt.liveRiskLevels.entryPrice
+          : null;
+      markerLabel = bt.liveRiskLevels.direction === 'long' ? 'Long' : 'Short';
+    }
   }
 
   //       Fallback: inspect bt.markers (sorted oldest-first) for arrowUp / arrowDown
-  if (!detectedEntry) {
+  if (!detectedEntry && !entryAlertSkipped) {
     for (let i = bt.markers.length - 1; i >= 0; i--) {
       const m = bt.markers[i];
       if (m.time < closedBar.time) break;
       if (m.time === closedBar.time) {
+        if (m.alertSkipped || m.kind === 'alertSkipped') continue;
         if (m.shape === 'arrowUp') {
           detectedEntry = 'buy';
           markerLabel = m.text || 'Long';
@@ -550,10 +565,10 @@ export function evaluatePineAlert(params: {
       signalSummary: `سیگنال ${detectedEntry === 'buy' ? 'خرید (BUY ▲)' : 'فروش (SELL ▼)'} — ${strategyName} (${markerLabel})`,
     });
   } else if (!detectedEntry) {
-    // c) Signal-based close (e.g. strategy.close("Long")) on closedBar
+    // c) Signal-based close (e.g. strategy.close("Long")) on closedBar — only for non-skipped positions
     for (let i = 0; i < bt.trades.length; i++) {
       const tr = bt.trades[i];
-      if (tr.exitTime === closedBar.time && tr.exitReason === 'سیگنال') {
+      if (tr.exitTime === closedBar.time && tr.exitReason === 'سیگنال' && !tr.alertSkipped) {
         if (matchesExitForDirection(tr.direction)) {
           const sigType: 'buy' | 'sell' = tr.direction === 'long' ? 'sell' : 'buy';
           const exactExitPrice =
@@ -592,6 +607,7 @@ export function evaluatePineAlert(params: {
 
   if (
     livePos &&
+    !livePos.alertSkipped &&
     (!confirmOnClose || livePos.entryTime <= closedBar.time) &&
     Number.isFinite(currentPx) &&
     currentPx > 0
@@ -685,10 +701,15 @@ export function evaluatePineAlert(params: {
         let preEntry: 'buy' | 'sell' | null = null;
         let preEntryPrice: number | null = null;
         let preMarkerLabel = '';
+        let preEntrySkipped = false;
 
         for (let i = 0; i < btPreClose.trades.length; i++) {
           const tr = btPreClose.trades[i];
           if (tr.entryTime === liveBar.time) {
+            if (tr.alertSkipped) {
+              preEntrySkipped = true;
+              break;
+            }
             preEntry = tr.direction === 'long' ? 'buy' : 'sell';
             preEntryPrice =
               Number.isFinite(tr.entryPrice) && tr.entryPrice > 0 ? tr.entryPrice : null;
@@ -699,23 +720,29 @@ export function evaluatePineAlert(params: {
 
         if (
           !preEntry &&
+          !preEntrySkipped &&
           btPreClose.liveRiskLevels &&
           btPreClose.liveRiskLevels.entryTime === liveBar.time
         ) {
-          preEntry = btPreClose.liveRiskLevels.direction === 'long' ? 'buy' : 'sell';
-          preEntryPrice =
-            Number.isFinite(btPreClose.liveRiskLevels.entryPrice) &&
-            btPreClose.liveRiskLevels.entryPrice > 0
-              ? btPreClose.liveRiskLevels.entryPrice
-              : null;
-          preMarkerLabel = btPreClose.liveRiskLevels.direction === 'long' ? 'Long' : 'Short';
+          if (btPreClose.liveRiskLevels.alertSkipped) {
+            preEntrySkipped = true;
+          } else {
+            preEntry = btPreClose.liveRiskLevels.direction === 'long' ? 'buy' : 'sell';
+            preEntryPrice =
+              Number.isFinite(btPreClose.liveRiskLevels.entryPrice) &&
+              btPreClose.liveRiskLevels.entryPrice > 0
+                ? btPreClose.liveRiskLevels.entryPrice
+                : null;
+            preMarkerLabel = btPreClose.liveRiskLevels.direction === 'long' ? 'Long' : 'Short';
+          }
         }
 
-        if (!preEntry) {
+        if (!preEntry && !preEntrySkipped) {
           for (let i = btPreClose.markers.length - 1; i >= 0; i--) {
             const m = btPreClose.markers[i];
             if (m.time < liveBar.time) break;
             if (m.time === liveBar.time) {
+              if (m.alertSkipped || m.kind === 'alertSkipped') continue;
               if (m.shape === 'arrowUp') {
                 preEntry = 'buy';
                 preMarkerLabel = m.text || 'Long';

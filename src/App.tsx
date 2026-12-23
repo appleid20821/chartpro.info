@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { SiteLayoutId } from './lib/siteTheme';
+import type { SignalBorderSpeed, SiteLayoutId } from './lib/siteTheme';
 import { serializeEntryCandleFilterSig } from './lib/entryCandleFilter';
 import { serializeEntryFiltersSig } from './lib/entryFilters';
 import {
@@ -129,9 +129,15 @@ import {
   type ChartPaneConfig,
 } from './lib/multiChartWorkspace';
 import {
+  getCachedBacktestResult,
+  getCachedFullPaneHistory,
   getCachedPaneCandles,
+  mergeLiveTickIntoCandles,
   seedCachedPaneCandles,
+  seedFullPaneHistory,
+  setCachedBacktestResult,
 } from './lib/multiChartDataCache';
+import { subscribeMultiChartLive } from './lib/multiChartLiveHub';
 import {
   DEFAULT_CHART_STYLE,
   loadChartStyle,
@@ -314,6 +320,7 @@ const DEFAULT_SETTINGS: BacktestSettings = {
   stopLossPct: 2.5,
   takeProfitPct: 5,
   allowShort: true,
+  ignoreOppositeSignalExit: false,
   reverseSignals: false,
   showRiskLevelsOnChart: false,
   liquidationEnabled: false,
@@ -452,6 +459,9 @@ export interface AppWorkspaceProps {
   isTabActive?: boolean;
   hasWorkspaceTabBar?: boolean;
   siteLayout?: SiteLayoutId;
+  signalBorderAlert?: boolean;
+  signalBorderColor?: string;
+  signalBorderSpeed?: SignalBorderSpeed;
   initialTabSeed?: WorkspaceTabSeed | null;
   sharedIsDark?: boolean;
   onToggleSharedDark?: () => void;
@@ -481,6 +491,9 @@ export default function App({
   isTabActive = true,
   hasWorkspaceTabBar = false,
   siteLayout = 'split_left',
+  signalBorderAlert = true,
+  signalBorderColor = '#FDE68A',
+  signalBorderSpeed = 'normal',
   initialTabSeed = null,
   sharedIsDark,
   onToggleSharedDark,
@@ -1879,6 +1892,10 @@ export default function App({
   const [multiChartLayout, setMultiChartLayout] = useState<ChartGridLayout>(
     () => (initialLiveRestore?.multiChartLayout as ChartGridLayout | undefined) ?? 1
   );
+  const [multiChartAllLive, setMultiChartAllLive] = useState<boolean>(
+    () => initialLiveRestore?.multiChartAllLive ?? true
+  );
+  const [multiChartSyncCrosshair, setMultiChartSyncCrosshair] = useState<boolean>(true);
   const [activePaneIndex, setActivePaneIndex] = useState<number>(() => {
     const layout = (initialLiveRestore?.multiChartLayout as ChartGridLayout | undefined) ?? 1;
     const rawIdx = initialLiveRestore?.activePaneIndex ?? 0;
@@ -1889,13 +1906,17 @@ export default function App({
     layout: ChartGridLayout;
     activePaneIndex?: number;
     panes?: ChartPaneConfig[];
+    allLive?: boolean;
     createdAt: number;
   } | null>(
-    initialLiveRestore?.multiChartLayout
+    initialLiveRestore &&
+      (initialLiveRestore.multiChartLayout ||
+        (Array.isArray(initialLiveRestore.multiPanes) && initialLiveRestore.multiPanes.length > 0))
       ? {
-          layout: initialLiveRestore.multiChartLayout as ChartGridLayout,
+          layout: (initialLiveRestore.multiChartLayout as ChartGridLayout | undefined) ?? 1,
           activePaneIndex: initialLiveRestore.activePaneIndex,
           panes: initialLiveRestore.multiPanes,
+          allLive: initialLiveRestore.multiChartAllLive,
           createdAt: Date.now(),
         }
       : null
@@ -2017,29 +2038,33 @@ export default function App({
     });
   }, [multiChartLayout, multiTileHeightsStorageKey]);
   const [multiPanes, setMultiPanes] = useState<ChartPaneConfig[]>(() =>
-    ensureSixteenPanes([], {
-      pair: activePair,
-      timeframe,
-      historyLimit,
-      script,
-      appliedScript,
-      activePresetId,
-      activeSavedScriptId,
-      activeCatalogScriptId,
-      settings,
-      activeIndicators,
-      showVolume,
-      showIndicators,
-      showMarkers,
-      showForexSessions,
-      chartStyle,
-      selectedTimezone,
-    })
+    ensureSixteenPanes(
+      Array.isArray(initialLiveRestore?.multiPanes) ? initialLiveRestore.multiPanes : [],
+      {
+        pair: activePair,
+        timeframe,
+        historyLimit,
+        script,
+        appliedScript,
+        activePresetId,
+        activeSavedScriptId,
+        activeCatalogScriptId,
+        settings,
+        activeIndicators,
+        showVolume,
+        showIndicators,
+        showMarkers,
+        showForexSessions,
+        chartStyle,
+        selectedTimezone,
+      }
+    )
   );
   const multiPanesRef = useRef<ChartPaneConfig[]>(multiPanes);
   multiPanesRef.current = multiPanes;
   const hydratedMultiScopeRef = useRef<string | null>(null);
   const isSwitchingPaneRef = useRef<boolean>(false);
+  const silentPaneSwitchFetchRef = useRef<boolean>(false);
 
   // Hydrate saved multi-chart layout & panes when account/tab scope changes
   useEffect(() => {
@@ -2067,7 +2092,7 @@ export default function App({
 
     const restored = pendingRestoredMultiChartRef.current;
     const hasPendingRestore =
-      Boolean(restored) && Date.now() - (restored?.createdAt ?? 0) < 10_000;
+      Boolean(restored) && Date.now() - (restored?.createdAt ?? 0) < 60_000;
 
     const targetLayout: ChartGridLayout = hasPendingRestore && restored
       ? restored.layout
@@ -2080,6 +2105,10 @@ export default function App({
       hasPendingRestore && restored && typeof restored.activePaneIndex === 'number'
         ? restored.activePaneIndex
         : loaded.activePaneIndex;
+    const targetAllLive =
+      hasPendingRestore && restored && typeof restored.allLive === 'boolean'
+        ? restored.allLive
+        : (loaded.allLive ?? true);
 
     // Only enforce VIP cap once accessStatus has actually loaded from the server
     const shouldCapVip =
@@ -2091,6 +2120,8 @@ export default function App({
 
     setMultiPanes(targetPanes);
     setMultiChartLayout(safeLayout);
+    setMultiChartAllLive(targetAllLive);
+    setMultiChartSyncCrosshair(loaded.syncCrosshair ?? true);
     setActivePaneIndex(safeIdx);
     setZoomedPaneIndex(null);
 
@@ -2099,6 +2130,8 @@ export default function App({
         layout: safeLayout,
         activePaneIndex: safeIdx,
         panes: targetPanes,
+        allLive: targetAllLive,
+        syncCrosshair: loaded.syncCrosshair ?? true,
       });
     }
     hydratedMultiScopeRef.current = tabScopeKey;
@@ -2147,12 +2180,16 @@ export default function App({
         layout: multiChartLayout,
         activePaneIndex: idx,
         panes: next,
+        allLive: multiChartAllLive,
+        syncCrosshair: multiChartSyncCrosshair,
       });
       return next;
     });
   }, [
     tabScopeKey,
     multiChartLayout,
+    multiChartAllLive,
+    multiChartSyncCrosshair,
     activePaneIndex,
     activePair,
     timeframe,
@@ -2184,9 +2221,9 @@ export default function App({
       if (targetIndex < 0 || targetIndex >= multiPanesRef.current.length) return;
       if (targetIndex === activePaneIndex) return;
 
-      // Snapshot outgoing active pane + seed its candles into shared cache
+      // Snapshot outgoing active pane + seed its candles into shared full & tile cache
       if (candles.length > 0) {
-        seedCachedPaneCandles(activePair, timeframe, candles, dataSource);
+        seedFullPaneHistory(activePair, timeframe, historyLimit, candles, dataSource);
       }
       const outgoingSnapshot: ChartPaneConfig = {
         index: activePaneIndex,
@@ -2213,13 +2250,24 @@ export default function App({
       if (!targetPane) return;
 
       isSwitchingPaneRef.current = true;
+      silentPaneSwitchFetchRef.current = true;
       setMultiPanes(nextPanes);
       setActivePaneIndex(targetIndex);
 
-      // Immediately pre-seed cached candles for target pane so chart & bottom Equity Curve switch instantaneously
-      const cachedTarget = getCachedPaneCandles(targetPane.pair, targetPane.timeframe);
+      // Immediately pre-seed cached live candles for target pane so chart & bottom Equity Curve switch instantaneously with zero reload
+      const cachedFullTarget = getCachedFullPaneHistory(
+        targetPane.pair,
+        targetPane.timeframe,
+        targetPane.historyLimit
+      );
+      const cachedTarget = cachedFullTarget ?? getCachedPaneCandles(targetPane.pair, targetPane.timeframe);
       if (cachedTarget && cachedTarget.candles.length > 0) {
         setCandles(cachedTarget.candles);
+        setDataSource(cachedTarget.source);
+        setLatestTick(cachedTarget.candles[cachedTarget.candles.length - 1]);
+        setIsLoading(false);
+        setSyncProgress(null);
+        setError(null);
       }
 
       setActivePair(targetPane.pair);
@@ -2247,6 +2295,7 @@ export default function App({
         layout: multiChartLayout,
         activePaneIndex: targetIndex,
         panes: nextPanes,
+        allLive: multiChartAllLive,
       });
 
       window.setTimeout(() => {
@@ -2275,8 +2324,37 @@ export default function App({
       selectedTimezone,
       tabScopeKey,
       multiChartLayout,
+      multiChartAllLive,
     ]
   );
+
+  const handleToggleMultiChartAllLive = useCallback(() => {
+    setMultiChartAllLive((prev) => {
+      const next = !prev;
+      saveMultiChartWorkspace(tabScopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex,
+        panes: multiPanesRef.current,
+        allLive: next,
+        syncCrosshair: multiChartSyncCrosshair,
+      });
+      return next;
+    });
+  }, [tabScopeKey, multiChartLayout, activePaneIndex, multiChartSyncCrosshair]);
+
+  const handleToggleMultiChartSyncCrosshair = useCallback(() => {
+    setMultiChartSyncCrosshair((prev) => {
+      const next = !prev;
+      saveMultiChartWorkspace(tabScopeKey, {
+        layout: multiChartLayout,
+        activePaneIndex,
+        panes: multiPanesRef.current,
+        allLive: multiChartAllLive,
+        syncCrosshair: next,
+      });
+      return next;
+    });
+  }, [tabScopeKey, multiChartLayout, activePaneIndex, multiChartAllLive]);
 
   const handleSelectMultiLayout = useCallback(
     (nextLayout: ChartGridLayout) => {
@@ -2297,12 +2375,13 @@ export default function App({
         layout: nextLayout,
         activePaneIndex: nextIdx,
         panes: multiPanesRef.current,
+        allLive: multiChartAllLive,
       });
       if (activePaneIndex >= nextLayout) {
         handleSelectMultiPane(0);
       }
     },
-    [requireFeatureAccess, activePaneIndex, handleSelectMultiPane, tabScopeKey]
+    [requireFeatureAccess, activePaneIndex, handleSelectMultiPane, tabScopeKey, multiChartAllLive]
   );
 
   const handleSyncStrategyToAllPanes = useCallback(() => {
@@ -2324,11 +2403,13 @@ export default function App({
         layout: multiChartLayout,
         activePaneIndex,
         panes: next,
+        allLive: multiChartAllLive,
       });
       return next;
     });
   }, [
     multiChartLayout,
+    multiChartAllLive,
     script,
     appliedScript,
     activePresetId,
@@ -2346,10 +2427,11 @@ export default function App({
         layout: multiChartLayout,
         activePaneIndex,
         panes: next,
+        allLive: multiChartAllLive,
       });
       return next;
     });
-  }, [multiChartLayout, timeframe, tabScopeKey, activePaneIndex]);
+  }, [multiChartLayout, multiChartAllLive, timeframe, tabScopeKey, activePaneIndex]);
 
   const handleSyncStyleToAllPanes = useCallback(() => {
     setMultiPanes((prev) => {
@@ -2369,11 +2451,13 @@ export default function App({
         layout: multiChartLayout,
         activePaneIndex,
         panes: next,
+        allLive: multiChartAllLive,
       });
       return next;
     });
   }, [
     multiChartLayout,
+    multiChartAllLive,
     chartStyle,
     showVolume,
     showIndicators,
@@ -2655,7 +2739,7 @@ export default function App({
 
   // Sync & fetch up to 300,000 candles (open) or 3,000,000 candles (VIP) for CEX pairs or on-chain OHLCV for DEX pools
   const fetchHistory = useCallback(
-    (pair: MarketPair, tf: Timeframe, limit: number) => {
+    (pair: MarketPair, tf: Timeframe, limit: number, options?: { force?: boolean; silent?: boolean }) => {
       activeSyncRef.current?.close();
       activeSyncRef.current = null;
       activeSyncAbortRef.current?.abort();
@@ -2679,45 +2763,7 @@ export default function App({
         (pair.marketType === 'cex' || pair.marketType === 'hyperliquid_futures') &&
         effectiveLimit > 300000;
 
-      setIsLoading(true);
-      setError(null);
-      setLatestTick(null);
-      setDeepHistoryMeta(null);
-      const isTsEvmChain = Boolean(
-        pair.chainId &&
-          ['ethereum', 'bsc', 'base', 'arbitrum', 'polygon', 'avalanche', 'berachain', 'unichain'].includes(
-            pair.chainId
-          )
-      );
-      setSyncProgress({
-        loaded: 0,
-        target: effectiveLimit,
-        pct: 2,
-        source:
-          pair.marketType === 'dex'
-            ? isTsEvmChain
-              ? `TradingStrategy.ai (${pair.chainLabel ?? pair.chainId ?? 'DEX'})`
-              : `GeckoTerminal (${pair.chainLabel ?? pair.chainId ?? 'DEX'})`
-            : pair.marketType === 'forex'
-            ? pair.forexSource || 'Forex / OANDA'
-            : pair.marketType === 'mexc_futures'
-            ? 'MEXC Futures'
-            : pair.marketType === 'tabdeal_futures'
-            ? 'Tabdeal Futures'
-            : pair.marketType === 'hyperliquid_futures'
-            ? isDeepVip
-              ? 'Hyperliquid Perp + Archive (VIP 3M)'
-              : limit > 5000
-              ? 'Hyperliquid Perp + Archive'
-              : 'Hyperliquid Perp'
-            : isDeepVip
-            ? 'Binance Vision Archive (VIP 3M)'
-            : limit > 3000
-            ? 'Binance Vision + MEXC Live'
-            : 'MEXC / Binance',
-        fromCache: false,
-      });
-
+      // Refresh ticker quietly in background regardless of cache hit
       fetch(`/api/ticker?${marketQs}`)
         .then((r) => (r.ok ? (r.json() as Promise<Ticker24h>) : null))
         .then((t) => {
@@ -2726,6 +2772,75 @@ export default function App({
         .catch(() => {
           // live SSE stream will update ticker
         });
+
+      // Instant zero-reload switch when full live history is already cached in memory
+      if (!options?.force && !isDeepVip) {
+        const cachedFull = getCachedFullPaneHistory(pair, tf, effectiveLimit);
+        if (cachedFull && cachedFull.candles.length > 0) {
+          setCandles(cachedFull.candles);
+          setDataSource(cachedFull.source);
+          setLatestTick(cachedFull.candles[cachedFull.candles.length - 1]);
+          setDeepHistoryMeta(null);
+          setSyncProgress(null);
+          setError(null);
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      const cachedTile = !options?.force ? getCachedPaneCandles(pair, tf) : null;
+      const isSilentBackgroundSync = Boolean(
+        options?.silent && cachedTile && cachedTile.candles.length >= 30
+      );
+
+      if (isSilentBackgroundSync && cachedTile) {
+        setCandles(cachedTile.candles);
+        setDataSource(cachedTile.source);
+        setLatestTick(cachedTile.candles[cachedTile.candles.length - 1]);
+        setError(null);
+        setDeepHistoryMeta(null);
+        setSyncProgress(null);
+        setIsLoading(false);
+      } else {
+        setIsLoading(true);
+        setError(null);
+        setLatestTick(null);
+        setDeepHistoryMeta(null);
+        const isTsEvmChain = Boolean(
+          pair.chainId &&
+            ['ethereum', 'bsc', 'base', 'arbitrum', 'polygon', 'avalanche', 'berachain', 'unichain'].includes(
+              pair.chainId
+            )
+        );
+        setSyncProgress({
+          loaded: 0,
+          target: effectiveLimit,
+          pct: 2,
+          source:
+            pair.marketType === 'dex'
+              ? isTsEvmChain
+                ? `TradingStrategy.ai (${pair.chainLabel ?? pair.chainId ?? 'DEX'})`
+                : `GeckoTerminal (${pair.chainLabel ?? pair.chainId ?? 'DEX'})`
+              : pair.marketType === 'forex'
+              ? pair.forexSource || 'Forex / OANDA'
+              : pair.marketType === 'mexc_futures'
+              ? 'MEXC Futures'
+              : pair.marketType === 'tabdeal_futures'
+              ? 'Tabdeal Futures'
+              : pair.marketType === 'hyperliquid_futures'
+              ? isDeepVip
+                ? 'Hyperliquid Perp + Archive (VIP 3M)'
+                : limit > 5000
+                ? 'Hyperliquid Perp + Archive'
+                : 'Hyperliquid Perp'
+              : isDeepVip
+              ? 'Binance Vision Archive (VIP 3M)'
+              : limit > 3000
+              ? 'Binance Vision + MEXC Live'
+              : 'MEXC / Binance',
+          fromCache: false,
+        });
+      }
 
       if (isDeepVip) {
         const controller = new AbortController();
@@ -2862,13 +2977,15 @@ export default function App({
           };
 
           if (msg.type === 'progress') {
-            setSyncProgress({
-              loaded: msg.loaded ?? 0,
-              target: msg.target ?? effectiveLimit,
-              pct: msg.pct ?? 0,
-              source: msg.source ?? 'Market API',
-              fromCache: Boolean(msg.fromCache),
-            });
+            if (!isSilentBackgroundSync) {
+              setSyncProgress({
+                loaded: msg.loaded ?? 0,
+                target: msg.target ?? effectiveLimit,
+                pct: msg.pct ?? 0,
+                source: msg.source ?? 'Market API',
+                fromCache: Boolean(msg.fromCache),
+              });
+            }
           } else if (msg.type === 'done') {
             es.close();
             if (activeSyncRef.current === es) activeSyncRef.current = null;
@@ -2883,6 +3000,7 @@ export default function App({
             if (myGen !== fetchGenRef.current) return;
 
             const decoded = decodeBinaryCandles(buf);
+            seedFullPaneHistory(pair, tf, effectiveLimit, decoded, srcHeader);
             setCandles(decoded);
             setDataSource(srcHeader);
             setSyncProgress(null);
@@ -2890,14 +3008,18 @@ export default function App({
           } else if (msg.type === 'error') {
             es.close();
             if (activeSyncRef.current === es) activeSyncRef.current = null;
-            setError(msg.message || 'خطا در همگام‌سازی کندل‌ها');
+            if (!isSilentBackgroundSync) {
+              setError(msg.message || 'خطا در همگام‌سازی کندل‌ها');
+            }
             setSyncProgress(null);
             setIsLoading(false);
           }
         } catch (err) {
           es.close();
           if (myGen === fetchGenRef.current) {
-            setError(err instanceof Error ? err.message : 'خطای ناشناخته در خواندن دیتا');
+            if (!isSilentBackgroundSync) {
+              setError(err instanceof Error ? err.message : 'خطای ناشناخته در خواندن دیتا');
+            }
             setSyncProgress(null);
             setIsLoading(false);
           }
@@ -2908,7 +3030,9 @@ export default function App({
         if (myGen !== fetchGenRef.current) return;
         es.close();
         if (activeSyncRef.current === es) activeSyncRef.current = null;
-        setError('ارتباط با سرور همگام‌سازی قطع شد. لطفاً دوباره تلاش کنید.');
+        if (!isSilentBackgroundSync) {
+          setError('ارتباط با سرور همگام‌سازی قطع شد. لطفاً دوباره تلاش کنید.');
+        }
         setSyncProgress(null);
         setIsLoading(false);
       };
@@ -2960,7 +3084,9 @@ export default function App({
   );
 
   useEffect(() => {
-    fetchHistory(activePair, timeframe, historyLimit);
+    const isSilent = silentPaneSwitchFetchRef.current;
+    silentPaneSwitchFetchRef.current = false;
+    fetchHistory(activePair, timeframe, historyLimit, isSilent ? { silent: true } : undefined);
     return () => {
       activeSyncRef.current?.close();
       activeSyncAbortRef.current?.abort();
@@ -2969,7 +3095,6 @@ export default function App({
 
   // Real-time SSE stream for active CEX or DEX pair
   useEffect(() => {
-    setLatestTick(null);
     const marketQs = buildMarketQuery(activePair);
     const es = new EventSource(`/api/stream?${marketQs}&interval=${timeframe}`);
 
@@ -3056,9 +3181,32 @@ export default function App({
     return () => {
       es.close();
       setStreamConnected(false);
-      setLatestTick(null);
+      if (!(multiChartLayout > 1 && multiChartAllLive)) {
+        setLatestTick(null);
+      }
     };
-  }, [activePair, timeframe]);
+  }, [activePair, timeframe, multiChartLayout, multiChartAllLive]);
+
+  // Keep active pane candles & Equity Curve 100% live immediately on switch via the already-open 16-chart multiplexed stream
+  useEffect(() => {
+    if (!(multiChartLayout > 1 && multiChartAllLive) || !isTabActive || replayActive) return;
+    const unsubscribe = subscribeMultiChartLive(activePair, timeframe, ({ candles: incoming, price }) => {
+      if (incoming.length === 0 && !(typeof price === 'number' && Number.isFinite(price) && price > 0)) return;
+      setStreamConnected(true);
+      setCandles((prev) => {
+        if (prev.length === 0) return prev;
+        const maxKeep = Math.max(prev.length + 5, historyLimit, 1500);
+        const merged = mergeLiveTickIntoCandles(prev, incoming, price, maxKeep);
+        if (merged.latest) {
+          setLatestTick(merged.latest);
+        }
+        return merged.candles === prev ? prev : merged.candles;
+      });
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [activePair, timeframe, historyLimit, multiChartLayout, multiChartAllLive, isTabActive, replayActive]);
 
   // Reset Bar Replay when switching pair or timeframe
   useEffect(() => {
@@ -3238,6 +3386,7 @@ export default function App({
       settings.liquidationEnabled ? settings.leverage : 0,
       settings.marginMode ?? 'isolated',
       settings.tradeDirection ?? (settings.allowShort === false ? 'long_only' : 'both'),
+      settings.ignoreOppositeSignalExit ? 1 : 0,
       settings.reverseSignals ? 1 : 0,
       serializeEntryCandleFilterSig(settings),
       serializeEntryFiltersSig(settings),
@@ -3356,6 +3505,7 @@ export default function App({
   }, [script, appliedScript, displayedCandles, settings, isLiveBacktestMode, backtestMode, replayActive]);
 
   // Local chart backtest (runs on displayedCandles for live markers, SL/TP/Trailing Stop lines & Bar Replay)
+  // Shares live LRU backtest cache with all 16 MultiChartTile instances so switching panes updates Metrics & Equity Curve in 0ms
   const chartBacktestResult = useMemo(() => {
     if (displayedCandles.length < 30) return null;
     if (
@@ -3368,7 +3518,19 @@ export default function App({
     ) {
       return lastLiveEvalRef.current.result;
     }
-    return runPineBacktest(
+    const cacheLockedKey = !replayActive && activeLockedRiskExits.length > 0 ? activeLockedRiskKey : '';
+    if (!replayActive) {
+      const sharedCached = getCachedBacktestResult(
+        displayedCandles,
+        appliedScript,
+        settings,
+        cacheLockedKey
+      );
+      if (sharedCached) {
+        return sharedCached;
+      }
+    }
+    const computed = runPineBacktest(
       appliedScript,
       displayedCandles,
       settings,
@@ -3376,6 +3538,10 @@ export default function App({
         ? { lockedRiskExits: activeLockedRiskExits }
         : undefined
     );
+    if (!replayActive && !computed.error) {
+      setCachedBacktestResult(displayedCandles, appliedScript, settings, computed, cacheLockedKey);
+    }
+    return computed;
   }, [appliedScript, displayedCandles, settings, replayActive, activeLockedRiskExits, activeLockedRiskKey]);
 
   // Permanently lock any live intrabar risk exit (TSL / SL / TP / Liquidation) the instant it triggers on the forming bar
@@ -3468,6 +3634,7 @@ export default function App({
     const liveEntryDir = chartBacktestResult?.liveRiskLevels?.direction ?? null;
 
     return rawMarkers.map((m) => {
+      const isSkipped = Boolean(m.alertSkipped || m.kind === 'alertSkipped');
       let kind:
         | 'longEntry'
         | 'shortEntry'
@@ -3475,11 +3642,14 @@ export default function App({
         | 'stopLoss'
         | 'trailingStop'
         | 'liquidation'
-        | 'signalExit' = 'signalExit';
+        | 'signalExit'
+        | 'alertSkipped' = isSkipped ? 'alertSkipped' : 'signalExit';
       let tradeId: number | undefined;
       if (m.shape === 'arrowUp' || m.shape === 'arrowDown') {
         const dir = m.shape === 'arrowUp' ? 'long' : 'short';
-        kind = dir === 'long' ? 'longEntry' : 'shortEntry';
+        if (!isSkipped) {
+          kind = dir === 'long' ? 'longEntry' : 'shortEntry';
+        }
         const q = entryQueue.get(`${m.time}:${dir}`);
         if (q && q.length > 0) {
           tradeId = q.shift();
@@ -3488,11 +3658,13 @@ export default function App({
         }
       } else {
         const txtUpper = m.text.toUpperCase();
-        if (m.kind === 'liquidation' || txtUpper.includes('LIQ')) kind = 'liquidation';
-        else if (txtUpper.includes('TSL') || txtUpper.includes('TRAIL')) kind = 'trailingStop';
-        else if (txtUpper.includes('TP')) kind = 'takeProfit';
-        else if (txtUpper.includes('SL')) kind = 'stopLoss';
-        else kind = 'signalExit';
+        if (!isSkipped) {
+          if (m.kind === 'liquidation' || txtUpper.includes('LIQ')) kind = 'liquidation';
+          else if (txtUpper.includes('TSL') || txtUpper.includes('TRAIL')) kind = 'trailingStop';
+          else if (txtUpper.includes('TP')) kind = 'takeProfit';
+          else if (txtUpper.includes('SL')) kind = 'stopLoss';
+          else kind = 'signalExit';
+        }
         const dir = m.position === 'aboveBar' ? 'long' : 'short';
         const q = exitQueue.get(`${m.time}:${dir}`);
         if (q && q.length > 0) {
@@ -6960,8 +7132,11 @@ export default function App({
     activeTab,
     activeIndicators,
     multiChartLayout,
+    multiChartAllLive,
     activePaneIndex,
     multiTileHeights,
+    tabScopeKey,
+    multiTileHeightsStorageKey,
     chartStyle,
     showVolume,
     showIndicators,
@@ -6994,8 +7169,11 @@ export default function App({
     activeTab,
     activeIndicators,
     multiChartLayout,
+    multiChartAllLive,
     activePaneIndex,
     multiTileHeights,
+    tabScopeKey,
+    multiTileHeightsStorageKey,
     chartStyle,
     showVolume,
     showIndicators,
@@ -7040,41 +7218,64 @@ export default function App({
       setActiveIndicators(snap.activeIndicators.map((ind) => ({ ...ind, params: { ...ind.params } })));
     }
     if (snap.chartStyle) setChartStyle({ ...DEFAULT_CHART_STYLE, ...snap.chartStyle });
-    if (snap.multiChartLayout) {
-      const targetLayout = snap.multiChartLayout as ChartGridLayout;
+    const restoredAllLive =
+      typeof snap.multiChartAllLive === 'boolean' ? snap.multiChartAllLive : true;
+    setMultiChartAllLive(restoredAllLive);
+    if (snap.multiChartLayout || (Array.isArray(snap.multiPanes) && snap.multiPanes.length > 0)) {
+      const targetLayout = (snap.multiChartLayout as ChartGridLayout | undefined) ?? 1;
       const targetIdx = Math.max(
         0,
         Math.min(targetLayout - 1, Math.floor(snap.activePaneIndex ?? 0))
       );
+      const restoredPanes =
+        Array.isArray(snap.multiPanes) && snap.multiPanes.length > 0
+          ? ensureSixteenPanes(snap.multiPanes, {
+              pair: snap.activePair ?? activePair,
+              timeframe: (snap.timeframe as Timeframe) ?? timeframe,
+              historyLimit: snap.historyLimit ?? historyLimit,
+              script: snap.script ?? script,
+              appliedScript: snap.appliedScript ?? appliedScript,
+              activePresetId: snap.activePresetId ?? activePresetId,
+              activeSavedScriptId: snap.activeSavedScriptId ?? null,
+              activeCatalogScriptId: snap.activeCatalogScriptId ?? null,
+              settings: snap.settings ? { ...DEFAULT_SETTINGS, ...snap.settings } : settings,
+              activeIndicators: Array.isArray(snap.activeIndicators) ? snap.activeIndicators : activeIndicators,
+              showVolume,
+              showIndicators,
+              showMarkers,
+              showForexSessions,
+              chartStyle: snap.chartStyle ? { ...DEFAULT_CHART_STYLE, ...snap.chartStyle } : chartStyle,
+              selectedTimezone,
+            })
+          : undefined;
       pendingRestoredMultiChartRef.current = {
         layout: targetLayout,
         activePaneIndex: targetIdx,
-        panes: Array.isArray(snap.multiPanes) ? snap.multiPanes : undefined,
+        panes: restoredPanes,
+        allLive: restoredAllLive,
         createdAt: Date.now(),
       };
       setZoomedPaneIndex(null);
       setMultiChartLayout(targetLayout);
       setActivePaneIndex(targetIdx);
-      if (Array.isArray(snap.multiPanes) && snap.multiPanes.length > 0) {
-        const restoredPanes = ensureSixteenPanes(snap.multiPanes, {
-          pair: snap.activePair ?? activePair,
-          timeframe: (snap.timeframe as Timeframe) ?? timeframe,
-          historyLimit: snap.historyLimit ?? historyLimit,
-          script: snap.script ?? script,
-          appliedScript: snap.appliedScript ?? appliedScript,
-          activePresetId: snap.activePresetId ?? activePresetId,
-          activeSavedScriptId: snap.activeSavedScriptId ?? null,
-          activeCatalogScriptId: snap.activeCatalogScriptId ?? null,
-          settings: snap.settings ? { ...DEFAULT_SETTINGS, ...snap.settings } : settings,
-          activeIndicators: Array.isArray(snap.activeIndicators) ? snap.activeIndicators : activeIndicators,
-          showVolume,
-          showIndicators,
-          showMarkers,
-          showForexSessions,
-          chartStyle: snap.chartStyle ? { ...DEFAULT_CHART_STYLE, ...snap.chartStyle } : chartStyle,
-          selectedTimezone,
-        });
+      if (restoredPanes) {
         setMultiPanes(restoredPanes);
+        const activeRestored = restoredPanes[targetIdx];
+        if (activeRestored) {
+          setShowVolume(activeRestored.showVolume);
+          setShowIndicators(activeRestored.showIndicators);
+          setShowMarkers(activeRestored.showMarkers);
+          setShowForexSessions(activeRestored.showForexSessions);
+          if (activeRestored.selectedTimezone) {
+            setSelectedTimezone(activeRestored.selectedTimezone);
+          }
+        }
+        saveMultiChartWorkspace(tabScopeKey, {
+          layout: targetLayout,
+          activePaneIndex: targetIdx,
+          panes: restoredPanes,
+          allLive: restoredAllLive,
+        });
       }
     }
     if (snap.multiTileHeights && typeof snap.multiTileHeights === 'object') {
@@ -7157,45 +7358,80 @@ export default function App({
       },
       captureFullLiveSnapshot: () => {
         const s = pageSnapshotStateRef.current;
-        const clonedPanes =
-          s.multiChartLayout > 1
-            ? multiPanesRef.current.slice(0, s.multiChartLayout).map((p, idx) =>
-                idx === s.activePaneIndex
-                  ? {
-                      ...p,
-                      index: idx,
-                      pair: { ...s.activePair },
-                      timeframe: s.timeframe,
-                      historyLimit: s.historyLimit,
-                      script: s.script,
-                      appliedScript: s.appliedScript,
-                      activePresetId: s.activePresetId,
-                      activeSavedScriptId: s.activeSavedScriptId,
-                      activeCatalogScriptId: s.activeCatalogScriptId,
-                      settings: { ...s.settings },
-                      activeIndicators: s.activeIndicators.map((ind) => ({
-                        ...ind,
-                        params: { ...ind.params },
-                      })),
-                      showVolume: s.showVolume,
-                      showIndicators: s.showIndicators,
-                      showMarkers: s.showMarkers,
-                      showForexSessions: s.showForexSessions,
-                      chartStyle: { ...s.chartStyle },
-                      selectedTimezone: s.selectedTimezone,
-                    }
-                  : {
-                      ...p,
-                      pair: { ...p.pair },
-                      settings: { ...p.settings },
-                      chartStyle: { ...p.chartStyle },
-                      activeIndicators: p.activeIndicators.map((ind) => ({
-                        ...ind,
-                        params: { ...ind.params },
-                      })),
-                    }
-              )
-            : undefined;
+        const baseSeed = {
+          pair: { ...s.activePair },
+          timeframe: s.timeframe,
+          historyLimit: s.historyLimit,
+          script: s.script,
+          appliedScript: s.appliedScript,
+          activePresetId: s.activePresetId,
+          activeSavedScriptId: s.activeSavedScriptId,
+          activeCatalogScriptId: s.activeCatalogScriptId,
+          settings: { ...s.settings },
+          activeIndicators: s.activeIndicators.map((ind) => ({
+            ...ind,
+            params: { ...ind.params },
+          })),
+          showVolume: s.showVolume,
+          showIndicators: s.showIndicators,
+          showMarkers: s.showMarkers,
+          showForexSessions: s.showForexSessions,
+          chartStyle: { ...s.chartStyle },
+          selectedTimezone: s.selectedTimezone,
+        };
+        // ALWAYS capture all 16 multi-chart panes (even if currently viewing 1, 2, 4, or 8 charts)
+        const allSixteenPanes = ensureSixteenPanes(multiPanesRef.current, baseSeed).map((p, idx) =>
+          idx === s.activePaneIndex
+            ? {
+                ...p,
+                index: idx,
+                pair: { ...s.activePair },
+                timeframe: s.timeframe,
+                historyLimit: s.historyLimit,
+                script: s.script,
+                appliedScript: s.appliedScript,
+                activePresetId: s.activePresetId,
+                activeSavedScriptId: s.activeSavedScriptId,
+                activeCatalogScriptId: s.activeCatalogScriptId,
+                settings: { ...s.settings },
+                activeIndicators: s.activeIndicators.map((ind) => ({
+                  ...ind,
+                  params: { ...ind.params },
+                })),
+                showVolume: s.showVolume,
+                showIndicators: s.showIndicators,
+                showMarkers: s.showMarkers,
+                showForexSessions: s.showForexSessions,
+                chartStyle: { ...s.chartStyle },
+                selectedTimezone: s.selectedTimezone,
+              }
+            : {
+                ...p,
+                index: idx,
+                pair: { ...p.pair },
+                settings: { ...p.settings },
+                chartStyle: { ...p.chartStyle },
+                activeIndicators: p.activeIndicators.map((ind) => ({
+                  ...ind,
+                  params: { ...ind.params },
+                })),
+              }
+        );
+        // Flush latest 16-chart workspace & custom heights to localStorage before storageEntries are snapshotted
+        saveMultiChartWorkspace(s.tabScopeKey, {
+          layout: s.multiChartLayout,
+          activePaneIndex: s.activePaneIndex,
+          panes: allSixteenPanes,
+          allLive: s.multiChartAllLive,
+        });
+        try {
+          window.localStorage.setItem(
+            s.multiTileHeightsStorageKey,
+            JSON.stringify(s.multiTileHeights)
+          );
+        } catch {
+          // ignore storage quota errors
+        }
         return {
           activePair: { ...s.activePair },
           timeframe: s.timeframe,
@@ -7214,8 +7450,10 @@ export default function App({
           })),
           chartStyle: { ...s.chartStyle },
           multiChartLayout: s.multiChartLayout,
+          multiChartAllLive: s.multiChartAllLive,
           multiTileHeights: { ...s.multiTileHeights },
-          ...(clonedPanes ? { multiPanes: clonedPanes, activePaneIndex: s.activePaneIndex } : {}),
+          multiPanes: allSixteenPanes,
+          activePaneIndex: s.activePaneIndex,
           dockState: latestDockStateRef.current,
           openWindows: {
             isFloatingPineOpen: s.isFloatingPineOpen,
@@ -8179,6 +8417,10 @@ export default function App({
               isProVip={isFeatureLocked('multi_chart_pro')}
               hasPremiumAccess={!isFeatureLocked('multi_chart_pro')}
               zoomedPaneIndex={zoomedPaneIndex}
+              allLiveMode={multiChartAllLive}
+              onToggleAllLiveMode={handleToggleMultiChartAllLive}
+              syncCrosshair={multiChartSyncCrosshair}
+              onToggleSyncCrosshair={handleToggleMultiChartSyncCrosshair}
               onSelectLayout={handleSelectMultiLayout}
               onExitZoom={() => setZoomedPaneIndex(null)}
               onSyncStrategyToAll={handleSyncStrategyToAllPanes}
@@ -8642,7 +8884,7 @@ export default function App({
               fitSignal={fitSignal}
               focusTime={focusTime}
               focusNonce={focusNonce}
-              onRetry={() => fetchHistory(activePair, timeframe, historyLimit)}
+              onRetry={() => fetchHistory(activePair, timeframe, historyLimit, { force: true })}
               serverDrawings={activeServerDrawings}
               onPersistDrawings={authMode === 'server' ? handlePersistServerDrawings : undefined}
               isGuestLocked={isGuest}
@@ -8694,7 +8936,10 @@ export default function App({
             >
               {multiPanes.slice(0, multiChartLayout).map((pane) => {
                 const isPaneActive = pane.index === activePaneIndex;
-                const useFullEthChartInGrid = isPaneActive && (multiChartLayout === 2 || multiChartLayout === 4);
+                // When all-live mode is ON (default), keep uniform MultiChartTile instances mounted
+                // so clicking between 2, 4, 8, or 16 charts switches focus in 0ms with ZERO unmount/reload.
+                const useFullEthChartInGrid =
+                  !multiChartAllLive && isPaneActive && (multiChartLayout === 2 || multiChartLayout === 4);
                 const tileHeightClass =
                   multiChartLayout === 2
                     ? 'h-[450px] lg:h-[500px]'
@@ -8769,7 +9014,7 @@ export default function App({
                         fitSignal={fitSignal}
                         focusTime={focusTime}
                         focusNonce={focusNonce}
-                        onRetry={() => fetchHistory(activePair, timeframe, historyLimit)}
+                        onRetry={() => fetchHistory(activePair, timeframe, historyLimit, { force: true })}
                         serverDrawings={activeServerDrawings}
                         onPersistDrawings={authMode === 'server' ? handlePersistServerDrawings : undefined}
                         isGuestLocked={isGuest}
@@ -8806,6 +9051,9 @@ export default function App({
                         bidPrice={activePair.marketType !== 'dex' ? (ticker?.bidPrice ?? null) : null}
                         askPrice={activePair.marketType !== 'dex' ? (ticker?.askPrice ?? null) : null}
                         showBidAsk={showBidAsk && activePair.marketType !== 'dex'}
+                        crosshairSyncScope={tabScopeKey}
+                        crosshairSyncSourceId={`eth-pane-${pane.index}`}
+                        syncCrosshair={multiChartSyncCrosshair}
                       />
                     </div>
                   );
@@ -8833,6 +9081,13 @@ export default function App({
                     }
                     isActive={isPaneActive}
                     isDark={isDark}
+                    allLiveMode={multiChartAllLive}
+                    isTabActive={isTabActive}
+                    signalBorderAlert={signalBorderAlert}
+                    signalBorderColor={signalBorderColor}
+                    signalBorderSpeed={signalBorderSpeed}
+                    crosshairSyncScope={tabScopeKey}
+                    syncCrosshair={multiChartSyncCrosshair}
                     compactDensity={
                       multiChartLayout === 2
                         ? 'normal'
@@ -8845,13 +9100,16 @@ export default function App({
                     activeOverride={
                       isPaneActive
                         ? {
+                            pairKey: `${activePair.marketType}:${activePair.symbol || activePair.pairAddress || activePair.id}:${timeframe}`,
                             candles: displayedCandles,
                             latestTick: replayActive ? null : latestTick,
                             backtestResult: chartBacktestResult,
                             markers: numberedChartMarkers,
                             plots: liveStrategyPreviewPlots ?? chartBacktestResult?.plots ?? [],
+                            hasPreviewPlots: Boolean(liveStrategyPreviewPlots),
                             trailingStopExits,
                             isLoading,
+                            isReplay: replayActive,
                             error,
                             fitSignal,
                           }

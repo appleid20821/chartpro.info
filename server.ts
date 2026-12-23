@@ -1061,6 +1061,7 @@ function sanitizeServerBacktestSettings(raw?: Partial<BacktestSettings>): Backte
         : raw?.allowShort === false
           ? 'long_only'
           : 'both',
+    ignoreOppositeSignalExit: Boolean(raw?.ignoreOppositeSignalExit),
     reverseSignals: Boolean(raw?.reverseSignals),
     stopLossEnabled:
       typeof raw?.stopLossEnabled === 'boolean' ? raw.stopLossEnabled : undefined,
@@ -7924,6 +7925,7 @@ app.get('/api/sync-history', async (req, res) => {
 });
 
 // Binary Fast-Transfer Endpoint (supports full <=300k slices AND byte-range windowed slicing for 3M VIP datasets)
+const klinesBinSyncAttemptMs = new Map<string, number>();
 app.get('/api/klines-bin', async (req, res) => {
   let market: MarketRequest;
   try {
@@ -8016,7 +8018,22 @@ app.get('/api/klines-bin', async (req, res) => {
                 ? 'Hyperliquid Perp'
                 : 'MEXC Spot';
     let ds = loadDiskCache(cacheKey, interval, defaultSrc);
-    if (!ds || ds.count < Math.min(effectiveLimit, 100)) {
+    const nowMs = Date.now();
+    const attemptKey = `${cacheKey}:${effectiveLimit}`;
+    const lastAttemptMs = klinesBinSyncAttemptMs.get(attemptKey) ?? 0;
+    const needsMoreBars =
+      !ds ||
+      ds.count < Math.min(effectiveLimit, 100) ||
+      (ds.count < effectiveLimit && nowMs - lastAttemptMs > 5 * 60_000);
+    const isStale = Boolean(
+      ds && intervalCfg && nowMs - ds.updatedAt > Math.max(intervalCfg.ms * 2, 120_000)
+    );
+    if (!ds || needsMoreBars || isStale) {
+      klinesBinSyncAttemptMs.set(attemptKey, nowMs);
+      if (klinesBinSyncAttemptMs.size > 400) {
+        const oldest = klinesBinSyncAttemptMs.keys().next().value;
+        if (oldest !== undefined) klinesBinSyncAttemptMs.delete(oldest);
+      }
       ds = await syncHistoricalKlines(market, interval, effectiveLimit);
     }
 
@@ -8468,7 +8485,7 @@ interface MultiStreamMicroCacheEntry {
   candles: Candle[];
 }
 const multiStreamMicroCache = new Map<string, MultiStreamMicroCacheEntry>();
-const MULTI_STREAM_MICRO_TTL_MS = 1_100;
+const MULTI_STREAM_MICRO_TTL_MS = 850;
 
 app.get('/api/multi-stream', (req, res) => {
   const rawItemsParam = typeof req.query.items === 'string' ? req.query.items : '';
@@ -8527,12 +8544,12 @@ app.get('/api/multi-stream', (req, res) => {
     const cfg = INTERVAL_CONFIG[interval];
     const pollMs =
       market.marketType === 'dex'
-        ? 4_000
+        ? 3_000
         : market.marketType === 'forex'
-          ? 3_000
+          ? 2_000
           : cfg.isSubMinute
             ? 1_000
-            : 2_000;
+            : 1_200;
 
     seenKeys.add(key);
     subs.push({
@@ -8558,7 +8575,7 @@ app.get('/api/multi-stream', (req, res) => {
 
   let closed = false;
   let activeCount = 0;
-  const MAX_CONCURRENT = 8;
+  const MAX_CONCURRENT = 16;
 
   const dexStates = new Map<
     string,
@@ -8810,7 +8827,7 @@ app.get('/api/multi-stream', (req, res) => {
   };
 
   pumpDue();
-  const pumpTimer = setInterval(pumpDue, 500);
+  const pumpTimer = setInterval(pumpDue, 350);
   const keepAliveTimer = setInterval(() => {
     if (closed) return;
     try {

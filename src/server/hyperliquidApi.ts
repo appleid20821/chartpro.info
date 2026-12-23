@@ -1572,7 +1572,21 @@ export async function executeHyperliquidOrder(
 
   // Fetch live mid price from Hyperliquid (mandatory for k-scaled assets and IOC market pricing)
   const hlMid = await fetchHyperliquidMidPrice(meta.name);
-  let refPrice = isKScaled && hlMid > 0 ? hlMid : Number(input.price);
+  const rawInputPrice = Number(input.price);
+  let refPrice = rawInputPrice;
+  if (isKScaled && hlMid > 0) {
+    if (Number.isFinite(rawInputPrice) && rawInputPrice > 0) {
+      if (Math.abs(rawInputPrice - hlMid) / hlMid <= 0.5) {
+        refPrice = rawInputPrice;
+      } else if (Math.abs(rawInputPrice * 1000 - hlMid) / hlMid <= 0.5) {
+        refPrice = rawInputPrice * 1000;
+      } else {
+        refPrice = hlMid;
+      }
+    } else {
+      refPrice = hlMid;
+    }
+  }
   if (!Number.isFinite(refPrice) || refPrice <= 0) {
     refPrice = hlMid;
   }

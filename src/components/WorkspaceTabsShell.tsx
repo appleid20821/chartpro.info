@@ -591,10 +591,9 @@ export const WorkspaceTabsShell: React.FC = () => {
     );
   }, []);
 
-  // Build full master snapshot of ALL tabs, modular layouts, strategies, drawings, alerts & open windows
+  // Build full master snapshot of ALL tabs, all 16 multi-chart panes, modular layouts, strategies, drawings, alerts & open windows
   const buildMasterBackupRecord = useCallback(
     (id: string, name: string, createdAt: number): MasterWorkspaceBackup => {
-      const storageEntries = captureAllWorkspaceStorageEntries();
       const tabEntries: MasterBackupTabEntry[] = tabs.map((t) => {
         const ctrl = tabControllersRef.current.get(t.id);
         const liveSnapshot = ctrl ? ctrl.captureFullLiveSnapshot() : null;
@@ -611,6 +610,8 @@ export const WorkspaceTabsShell: React.FC = () => {
           liveSnapshot,
         };
       });
+      // Capture localStorage AFTER tabs flush their latest 16-chart panes & tile heights
+      const storageEntries = captureAllWorkspaceStorageEntries();
       return {
         id,
         version: 1,
@@ -1587,6 +1588,9 @@ export const WorkspaceTabsShell: React.FC = () => {
                 onOpenMobileMasterBackup={() => setIsMasterBackupModalOpen(true)}
                 onSwitchToDesktop={() => setViewportPreference('desktop')}
                 siteLayout={(tab.appearanceOverride ?? appearance).layoutId}
+                signalBorderAlert={(tab.appearanceOverride ?? appearance).multiChartSignalBorderAlert ?? true}
+                signalBorderColor={(tab.appearanceOverride ?? appearance).multiChartSignalBorderColor ?? '#FDE68A'}
+                signalBorderSpeed={(tab.appearanceOverride ?? appearance).multiChartSignalBorderSpeed ?? 'normal'}
                 initialTabSeed={tab.seed}
                 initialLiveRestore={pendingLiveRestores[tab.id] ?? null}
                 sharedIsDark={getSiteThemeById((tab.appearanceOverride ?? appearance).themeId).mode === 'dark'}

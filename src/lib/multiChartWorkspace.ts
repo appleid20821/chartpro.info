@@ -79,6 +79,8 @@ export interface PersistedMultiChartState {
   layout: ChartGridLayout;
   activePaneIndex: number;
   panes: ChartPaneConfig[];
+  allLive?: boolean;
+  syncCrosshair?: boolean;
 }
 
 export function createDefaultPane(
@@ -166,6 +168,8 @@ export function loadMultiChartWorkspace(
     layout: 1,
     activePaneIndex: 0,
     panes: ensureSixteenPanes([], baseSeed),
+    allLive: true,
+    syncCrosshair: true,
   };
   try {
     const raw = window.localStorage.getItem(storageKeyForScope(scopeKey));
@@ -178,7 +182,9 @@ export function loadMultiChartWorkspace(
     const panes = ensureSixteenPanes(Array.isArray(parsed.panes) ? parsed.panes : [], baseSeed);
     const rawIdx = typeof parsed.activePaneIndex === 'number' ? Math.floor(parsed.activePaneIndex) : 0;
     const activePaneIndex = Math.max(0, Math.min(layout - 1, rawIdx));
-    return { layout, activePaneIndex, panes };
+    const allLive = typeof parsed.allLive === 'boolean' ? parsed.allLive : true;
+    const syncCrosshair = typeof parsed.syncCrosshair === 'boolean' ? parsed.syncCrosshair : true;
+    return { layout, activePaneIndex, panes, allLive, syncCrosshair };
   } catch {
     return fallback;
   }

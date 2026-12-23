@@ -104,10 +104,10 @@ export function simulateProfitVaultTheory(
   const triggerMultiplier = thresholdMode === '2x_profit' ? 3 : 2;
   const minViable = Math.min(0.05, Math.max(0.001, safeInit * 0.005));
 
-  // result.trades is stored newest-first in pineEngine; sort chronologically
-  const sortedTrades = [...input.trades].sort(
-    (a, b) => a.id - b.id || a.exitTime - b.exitTime
-  );
+  // result.trades is stored newest-first in pineEngine; sort chronologically (exclude alert-skipped trades)
+  const sortedTrades = input.trades
+    .filter((t) => !t.alertSkipped)
+    .sort((a, b) => a.id - b.id || a.exitTime - b.exitTime);
 
   const computeTradePnl = (capitalBefore: number, trade: TradeRecord): number => {
     if (!Number.isFinite(capitalBefore) || capitalBefore <= minViable || trade.entryPrice <= 0) {

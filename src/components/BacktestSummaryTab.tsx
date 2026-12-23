@@ -312,8 +312,9 @@ export function BacktestSummaryTab({
         ? settings.initialCapital
         : 1000;
 
-    // Sort chronologically (pineEngine returns newest-first)
-    const chronoAll = [...result.trades].sort((a, b) => a.exitTime - b.exitTime || a.id - b.id);
+    // Sort chronologically (pineEngine returns newest-first; exclude alert-skipped trades from performance stats)
+    const executedTrades = result.trades.filter((t) => !t.alertSkipped);
+    const chronoAll = [...executedTrades].sort((a, b) => a.exitTime - b.exitTime || a.id - b.id);
     const chronoLong = chronoAll.filter((t) => t.direction === 'long');
     const chronoShort = chronoAll.filter((t) => t.direction === 'short');
 
@@ -321,7 +322,7 @@ export function BacktestSummaryTab({
     const longStats = computeDirectionalStats(chronoLong, safeInit);
     const shortStats = computeDirectionalStats(chronoShort, safeInit);
 
-    const isTruncated = result.metrics.totalTrades > result.trades.length;
+    const isTruncated = result.metrics.totalTrades > executedTrades.length;
 
     // Authoritative All-column stats (uses full backtest metrics when trades list was truncated)
     const allStats: DirectionalStats = {

@@ -45,6 +45,7 @@ import {
   normalizeExchangeOrderType,
   normalizeLimitOffsetMode,
   renderExchangeWebhookPayload,
+  resolveExchangeOrderExecution,
   type ExchangeOrderType,
   type ExchangeWebhookPresetId,
   type LimitOffsetMode,
@@ -538,6 +539,7 @@ function sanitizePineBacktestSettings(
     takeProfitPct: clampNum(src.takeProfitPct, 0, 1000, 0),
     allowShort,
     tradeDirection,
+    ignoreOppositeSignalExit: Boolean(src.ignoreOppositeSignalExit),
     reverseSignals: Boolean(src.reverseSignals),
     stopLossEnabled: typeof src.stopLossEnabled === 'boolean' ? src.stopLossEnabled : undefined,
     takeProfitEnabled: typeof src.takeProfitEnabled === 'boolean' ? src.takeProfitEnabled : undefined,
@@ -1527,17 +1529,34 @@ export function registerAlertEngine(
           : sig.barTime > alert.lastTriggeredBarTime;
       if (!isEligible) continue;
 
-      const activeOrderType =
-        sig.signalType === 'sell'
-          ? normalizeExchangeOrderType(alert.exchangeSellOrderType)
-          : normalizeExchangeOrderType(alert.exchangeBuyOrderType);
+      // Resolve effective order type taking exit/TSL overrides (exchangeTslBuyOrderType / exchangeTslSellOrderType) into account
+      const resolvedExec = resolveExchangeOrderExecution(
+        {
+          buyOrderType: alert.exchangeBuyOrderType,
+          sellOrderType: alert.exchangeSellOrderType,
+          tslBuyOrderType: alert.exchangeTslBuyOrderType,
+          tslSellOrderType: alert.exchangeTslSellOrderType,
+        },
+        sig.signalType,
+        Boolean(sig.isExit)
+      );
+      // Fixed Stop Loss, Trailing Stop, and Take Profit exits MUST ALWAYS use the exact stop/TP line price (sig.triggerPrice),
+      // never the volatile live market price at poll time (critical for accurate Limit exit pricing & locked risk exits).
+      const isRiskLevelExit =
+        Boolean(sig.isExit) &&
+        (sig.exitReason === 'استاپ تریل' ||
+          sig.exitReason === 'حد ضرر' ||
+          sig.exitReason === 'حد سود' ||
+          sig.exitReason === 'لیکویید');
       const execPrice =
-        alert.channels.exchange &&
-        activeOrderType === 'market' &&
-        currentLivePrice !== null &&
-        currentLivePrice > 0
-          ? currentLivePrice
-          : sig.triggerPrice;
+        isRiskLevelExit || resolvedExec.orderType === 'limit'
+          ? sig.triggerPrice
+          : alert.channels.exchange &&
+              resolvedExec.orderType === 'market' &&
+              currentLivePrice !== null &&
+              currentLivePrice > 0
+            ? currentLivePrice
+            : sig.triggerPrice;
 
       await fireServerAlert(
         alert,

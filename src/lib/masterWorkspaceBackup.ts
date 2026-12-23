@@ -36,6 +36,7 @@ export interface TabFullLiveSnapshot {
   activeIndicators: ActiveIndicatorConfig[];
   chartStyle: ChartStyleConfig;
   multiChartLayout: PageMultiChartLayout;
+  multiChartAllLive?: boolean;
   multiTileHeights: Record<number, number>;
   multiPanes?: ChartPaneConfig[];
   activePaneIndex?: number;
@@ -210,24 +211,19 @@ export function loadMasterWorkspaceBackups(): MasterWorkspaceBackup[] {
 }
 
 export function saveMasterWorkspaceBackups(backups: MasterWorkspaceBackup[]): boolean {
-  try {
-    window.localStorage.setItem(
-      MASTER_BACKUPS_STORAGE_KEY,
-      JSON.stringify(backups.slice(0, 20))
-    );
-    return true;
-  } catch {
-    // If quota exceeded due to many large backups, try keeping the most recent ones
+  const limits = [20, 6, 3, 1];
+  for (const limit of limits) {
     try {
       window.localStorage.setItem(
         MASTER_BACKUPS_STORAGE_KEY,
-        JSON.stringify(backups.slice(0, 6))
+        JSON.stringify(backups.slice(0, limit))
       );
       return true;
     } catch {
-      return false;
+      // Quota exceeded with current count; try storing fewer most-recent backups
     }
   }
+  return false;
 }
 
 export function parseImportedMasterBackup(jsonText: string): MasterWorkspaceBackup | null {

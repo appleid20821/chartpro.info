@@ -1,4 +1,4 @@
-import type { Candle, MarketPair, Timeframe } from '../types/market';
+import type { BacktestResult, Candle, MarketPair, BacktestSettings, Timeframe } from '../types/market';
 
 interface CachedCandlesEntry {
   candles: Candle[];
@@ -6,14 +6,97 @@ interface CachedCandlesEntry {
   fetchedAtMs: number;
 }
 
-const CACHE_TTL_MS = 20_000;
-const MAX_CONCURRENT_FETCHES = 6;
+interface CachedFullHistoryEntry {
+  candles: Candle[];
+  source: string;
+  effectiveLimit: number;
+  fetchedAtMs: number;
+}
+
+const CACHE_TTL_MS = 90_000;
+const FULL_HISTORY_TTL_MS = 180_000;
+const MAX_FULL_HISTORY_ENTRIES = 16;
+const MAX_FULL_HISTORY_CANDLES = 350_000;
+const MAX_TOTAL_FULL_HISTORY_CANDLES = 650_000;
+const MAX_TILE_FETCH_CANDLES = 10_000;
+const MAX_CONCURRENT_FETCHES = 8;
+const MAX_BACKTEST_CACHE_ENTRIES = 32;
 
 const candleCache = new Map<string, CachedCandlesEntry>();
+const fullHistoryCache = new Map<string, CachedFullHistoryEntry>();
 const inFlightRequests = new Map<string, Promise<CachedCandlesEntry>>();
+const backtestResultCache = new Map<string, BacktestResult>();
+const settingsHashCache = new WeakMap<BacktestSettings, string>();
 
 let activeFetches = 0;
 const waitQueue: Array<() => void> = [];
+
+function fnv1aHash(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function getSettingsSignature(settings: BacktestSettings): string {
+  const cached = settingsHashCache.get(settings);
+  if (cached !== undefined) return cached;
+  const sig = fnv1aHash(JSON.stringify(settings));
+  settingsHashCache.set(settings, sig);
+  return sig;
+}
+
+function buildBacktestCacheKey(
+  candles: Candle[],
+  script: string,
+  settings: BacktestSettings,
+  lockedKey = ''
+): string | null {
+  const len = candles.length;
+  if (len === 0) return null;
+  const first = candles[0];
+  const last = candles[len - 1];
+  const mid = candles[len >> 1];
+  const scriptSig = `${script.length}:${fnv1aHash(script)}`;
+  const settingsSig = getSettingsSignature(settings);
+  return `${len}:${first.time}:${mid.time}:${last.time}:${last.open}:${last.high}:${last.low}:${last.close}:${last.volume}|${scriptSig}|${settingsSig}|${lockedKey}`;
+}
+
+export function getCachedBacktestResult(
+  candles: Candle[],
+  script: string,
+  settings: BacktestSettings,
+  lockedKey = ''
+): BacktestResult | null {
+  const key = buildBacktestCacheKey(candles, script, settings, lockedKey);
+  if (!key) return null;
+  const hit = backtestResultCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU order
+  backtestResultCache.delete(key);
+  backtestResultCache.set(key, hit);
+  return hit;
+}
+
+export function setCachedBacktestResult(
+  candles: Candle[],
+  script: string,
+  settings: BacktestSettings,
+  result: BacktestResult,
+  lockedKey = ''
+): void {
+  const key = buildBacktestCacheKey(candles, script, settings, lockedKey);
+  if (!key) return;
+  backtestResultCache.delete(key);
+  backtestResultCache.set(key, result);
+  while (backtestResultCache.size > MAX_BACKTEST_CACHE_ENTRIES) {
+    const oldestKey = backtestResultCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    backtestResultCache.delete(oldestKey);
+  }
+}
 
 function acquireSlot(): Promise<void> {
   if (activeFetches < MAX_CONCURRENT_FETCHES) {
@@ -55,7 +138,18 @@ export function makeMultiChartCacheKey(pair: MarketPair, timeframe: Timeframe): 
 }
 
 export function getCachedPaneCandles(pair: MarketPair, timeframe: Timeframe): CachedCandlesEntry | null {
-  return candleCache.get(makeMultiChartCacheKey(pair, timeframe)) ?? null;
+  const key = makeMultiChartCacheKey(pair, timeframe);
+  const light = candleCache.get(key);
+  if (light && light.candles.length > 0) {
+    return light;
+  }
+  const full = fullHistoryCache.get(key);
+  if (full && full.candles.length > 0) {
+    const slice =
+      full.candles.length > 1500 ? full.candles.slice(full.candles.length - 1500) : full.candles;
+    return { candles: slice, source: full.source, fetchedAtMs: full.fetchedAtMs };
+  }
+  return null;
 }
 
 export function seedCachedPaneCandles(
@@ -72,6 +166,75 @@ export function seedCachedPaneCandles(
     source,
     fetchedAtMs: Date.now(),
   });
+}
+
+function getTotalFullHistoryCandles(): number {
+  let total = 0;
+  for (const entry of fullHistoryCache.values()) {
+    total += entry.candles.length;
+  }
+  return total;
+}
+
+export function seedFullPaneHistory(
+  pair: MarketPair,
+  timeframe: Timeframe,
+  effectiveLimit: number,
+  candles: Candle[],
+  source = 'Market API'
+): void {
+  if (!candles || candles.length === 0) return;
+  const key = makeMultiChartCacheKey(pair, timeframe);
+  const now = Date.now();
+  const existing = fullHistoryCache.get(key);
+  const existingIsFreshAndRicher =
+    Boolean(existing) &&
+    now - existing!.fetchedAtMs < FULL_HISTORY_TTL_MS &&
+    (existing!.candles.length > candles.length ||
+      (existing!.candles.length === candles.length && existing!.effectiveLimit > effectiveLimit));
+
+  // Keep full history in memory for instant zero-reload switching without letting smaller tile fetches downgrade richer cached history
+  if (!existingIsFreshAndRicher && candles.length <= MAX_FULL_HISTORY_CANDLES) {
+    // Refresh insertion order for simple LRU eviction across up to 16 panes & bounded total candles
+    fullHistoryCache.delete(key);
+    fullHistoryCache.set(key, {
+      candles,
+      source,
+      effectiveLimit: Math.max(effectiveLimit, candles.length),
+      fetchedAtMs: now,
+    });
+    while (
+      fullHistoryCache.size > MAX_FULL_HISTORY_ENTRIES ||
+      (fullHistoryCache.size > 1 && getTotalFullHistoryCandles() > MAX_TOTAL_FULL_HISTORY_CANDLES)
+    ) {
+      const oldestKey = fullHistoryCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      fullHistoryCache.delete(oldestKey);
+    }
+  }
+  seedCachedPaneCandles(pair, timeframe, candles, source);
+}
+
+export function getCachedFullPaneHistory(
+  pair: MarketPair,
+  timeframe: Timeframe,
+  effectiveLimit: number
+): CachedFullHistoryEntry | null {
+  const key = makeMultiChartCacheKey(pair, timeframe);
+  const entry = fullHistoryCache.get(key);
+  if (!entry || entry.candles.length === 0) return null;
+  if (Date.now() - entry.fetchedAtMs > FULL_HISTORY_TTL_MS) return null;
+  if (entry.effectiveLimit < effectiveLimit && entry.candles.length < effectiveLimit) {
+    return null;
+  }
+  if (effectiveLimit > 0 && entry.candles.length > effectiveLimit) {
+    return {
+      ...entry,
+      candles: entry.candles.slice(entry.candles.length - effectiveLimit),
+      effectiveLimit,
+    };
+  }
+  return entry;
 }
 
 export function mergeLiveTickIntoCandles(
@@ -151,17 +314,38 @@ export function applyMultiChartLiveTick(
   livePrice?: number | null
 ): Candle | null {
   const key = makeMultiChartCacheKey(pair, timeframe);
+  const nowMs = Date.now();
+  let latest: Candle | null = null;
+
   const existing = candleCache.get(key);
-  if (!existing || existing.candles.length === 0) return null;
-  const merged = mergeLiveTickIntoCandles(existing.candles, incoming, livePrice, 1500);
-  if (merged.candles !== existing.candles) {
+  if (existing && existing.candles.length > 0) {
+    const merged = mergeLiveTickIntoCandles(existing.candles, incoming, livePrice, 1500);
+    latest = merged.latest;
     candleCache.set(key, {
       ...existing,
       candles: merged.candles,
-      fetchedAtMs: Date.now(),
+      fetchedAtMs: nowMs,
     });
   }
-  return merged.latest;
+
+  const fullExisting = fullHistoryCache.get(key);
+  if (fullExisting && fullExisting.candles.length > 0) {
+    const maxKeep = Math.max(fullExisting.candles.length + 5, fullExisting.effectiveLimit, 1500);
+    const mergedFull = mergeLiveTickIntoCandles(
+      fullExisting.candles,
+      incoming,
+      livePrice,
+      Math.min(maxKeep, MAX_FULL_HISTORY_CANDLES)
+    );
+    if (!latest) latest = mergedFull.latest;
+    fullHistoryCache.set(key, {
+      ...fullExisting,
+      candles: mergedFull.candles,
+      fetchedAtMs: nowMs,
+    });
+  }
+
+  return latest;
 }
 
 function decodeBin(arrayBuffer: ArrayBuffer): Candle[] {
@@ -185,19 +369,35 @@ function decodeBin(arrayBuffer: ArrayBuffer): Candle[] {
 export async function fetchMultiChartCandles(
   pair: MarketPair,
   timeframe: Timeframe,
-  desiredLimit = 500,
+  desiredLimit = 1500,
   forceRefresh = false
 ): Promise<CachedCandlesEntry> {
+  const limit = Math.min(MAX_TILE_FETCH_CANDLES, Math.max(200, desiredLimit));
   const key = makeMultiChartCacheKey(pair, timeframe);
-  const existing = candleCache.get(key);
-  if (!forceRefresh && existing && Date.now() - existing.fetchedAtMs < CACHE_TTL_MS && existing.candles.length >= 30) {
-    return existing;
+
+  if (!forceRefresh) {
+    const fullHit = getCachedFullPaneHistory(pair, timeframe, limit);
+    if (fullHit && fullHit.candles.length >= 30) {
+      return {
+        candles: fullHit.candles,
+        source: fullHit.source,
+        fetchedAtMs: fullHit.fetchedAtMs,
+      };
+    }
+    const existing = candleCache.get(key);
+    if (
+      existing &&
+      Date.now() - existing.fetchedAtMs < CACHE_TTL_MS &&
+      existing.candles.length >= limit
+    ) {
+      return existing;
+    }
   }
 
-  const inflight = inFlightRequests.get(key);
+  const inflightKey = `${key}::${limit}`;
+  const inflight = inFlightRequests.get(inflightKey);
   if (inflight) return inflight;
 
-  const limit = Math.min(1000, Math.max(200, desiredLimit));
   const marketQs = buildMultiChartMarketQuery(pair);
 
   const reqPromise = (async (): Promise<CachedCandlesEntry> => {
@@ -216,15 +416,15 @@ export async function fetchMultiChartCandles(
         fetchedAtMs: Date.now(),
       };
       if (candles.length > 0) {
-        candleCache.set(key, entry);
+        seedFullPaneHistory(pair, timeframe, limit, candles, source);
       }
       return entry;
     } finally {
       releaseSlot();
-      inFlightRequests.delete(key);
+      inFlightRequests.delete(inflightKey);
     }
   })();
 
-  inFlightRequests.set(key, reqPromise);
+  inFlightRequests.set(inflightKey, reqPromise);
   return reqPromise;
 }

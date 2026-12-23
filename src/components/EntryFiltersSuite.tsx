@@ -1,4 +1,4 @@
-import { Activity, BarChart2, Check, Clock, ShieldAlert, TrendingUp } from 'lucide-react';
+import { Activity, BarChart2, BellOff, Check, Clock, ShieldAlert, TrendingUp } from 'lucide-react';
 import type {
   BacktestSettings,
   EntryFiltersConfig,
@@ -45,6 +45,7 @@ export function EntryFiltersSuite({
   const patchFilters = (patch: Partial<EntryFiltersConfig>) => {
     const merged: NormalizedEntryFiltersConfig = {
       postSlCooldown: patch.postSlCooldown ?? filters.postSlCooldown,
+      postWinAlertSkip: patch.postWinAlertSkip ?? filters.postWinAlertSkip,
       atrVolatility: patch.atrVolatility ?? filters.atrVolatility,
       volumeRatio: patch.volumeRatio ?? filters.volumeRatio,
       sessionTime: patch.sessionTime ?? filters.sessionTime,
@@ -285,6 +286,166 @@ export function EntryFiltersSuite({
             <p className={`text-[10px] leading-relaxed ${mutedCls}`}>
               بعد از {filters.postSlCooldown.consecutiveSlCount} استاپ‌لاس متوالی، تا{' '}
               {filters.postSlCooldown.cooldownBars} کندل بعدی هیچ پوزیشن جدیدی باز نمی‌شود و آلارم ورود به صرافی ارسال نمی‌گردد.
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* 1b. Post-Win Alert Skip */}
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() =>
+            patchFilters({
+              postWinAlertSkip: {
+                ...filters.postWinAlertSkip,
+                enabled: !filters.postWinAlertSkip.enabled,
+              },
+            })
+          }
+          className={`w-full flex items-center justify-between gap-2 rounded-lg border font-semibold transition-colors cursor-pointer disabled:opacity-50 ${btnPad} ${
+            filters.postWinAlertSkip.enabled
+              ? useExplicitTheme
+                ? isDark
+                  ? 'border-violet-500/55 bg-violet-500/15 text-violet-300'
+                  : 'border-violet-400 bg-violet-50 text-violet-800'
+                : 'border-violet-500/55 bg-violet-500/12 text-violet-800 dark:text-violet-300'
+              : inactiveHeaderBtnCls
+          }`}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <BellOff className="w-3.5 h-3.5 shrink-0" />
+            <span>اسکیپ آلارم بعد از ترید موفق (Post-Win Skip Alert)</span>
+          </span>
+          <span
+            dir="ltr"
+            className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono-num ${
+              filters.postWinAlertSkip.enabled ? 'bg-violet-500 text-white' : inactiveBadgeCls
+            }`}
+          >
+            {filters.postWinAlertSkip.enabled
+              ? `≥${filters.postWinAlertSkip.minProfitPct}% → Skip ${filters.postWinAlertSkip.skipTradesCount}`
+              : 'خاموش'}
+          </span>
+        </button>
+
+        {filters.postWinAlertSkip.enabled && (
+          <div className={`rounded-lg border ${compact ? 'p-2' : 'p-2.5'} space-y-2 ${cardSurfaceCls}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className={`text-[10.5px] font-medium ${mutedCls}`}>حداقل سود ترید (%):</span>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={0.1}
+                  max={1000}
+                  step={0.1}
+                  disabled={disabled}
+                  value={filters.postWinAlertSkip.minProfitPct}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (!Number.isFinite(v) || v < 0.1) return;
+                    patchFilters({
+                      postWinAlertSkip: {
+                        ...filters.postWinAlertSkip,
+                        minProfitPct: Math.min(1000, Math.round(v * 100) / 100),
+                      },
+                    });
+                  }}
+                  className={`${numInputPad} rounded border font-mono-num font-bold outline-none ${inputCls}`}
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className={`text-[10.5px] font-medium ${mutedCls}`}>تعداد معامله اسکیپ:</span>
+                <div className={`inline-flex items-center rounded border overflow-hidden ${groupBoxCls}`}>
+                  {[1, 2, 3, 5].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        patchFilters({
+                          postWinAlertSkip: {
+                            ...filters.postWinAlertSkip,
+                            skipTradesCount: cnt,
+                          },
+                        })
+                      }
+                      className={`px-2 py-0.5 text-[10.5px] font-mono-num font-bold cursor-pointer ${
+                        filters.postWinAlertSkip.skipTradesCount === cnt
+                          ? 'bg-violet-500 text-white'
+                          : inactiveBtnCls
+                      }`}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={1}
+                  max={50}
+                  step={1}
+                  disabled={disabled}
+                  value={filters.postWinAlertSkip.skipTradesCount}
+                  onChange={(e) => {
+                    const v = Math.round(Number(e.target.value));
+                    if (!Number.isFinite(v) || v < 1) return;
+                    patchFilters({
+                      postWinAlertSkip: {
+                        ...filters.postWinAlertSkip,
+                        skipTradesCount: Math.min(50, v),
+                      },
+                    });
+                  }}
+                  className={`w-12 px-1.5 py-0.5 text-[11px] rounded border font-mono-num font-bold outline-none ${inputCls}`}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
+                {[1, 2, 3, 5, 10].map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() =>
+                      patchFilters({
+                        postWinAlertSkip: {
+                          ...filters.postWinAlertSkip,
+                          minProfitPct: pct,
+                        },
+                      })
+                    }
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold cursor-pointer ${
+                      filters.postWinAlertSkip.minProfitPct === pct
+                        ? 'border-violet-500 bg-violet-500/20 text-violet-600 dark:text-violet-300'
+                        : `${groupBoxCls} ${inactiveBtnCls}`
+                    }`}
+                  >
+                    ≥{pct}%
+                  </button>
+                ))}
+              </div>
+              {showFilteredCount && (
+                <span className="text-[10px] font-mono-num font-semibold text-violet-600 dark:text-violet-300">
+                  الرت اسکیپ‌شده: {(breakdown?.postWinAlertSkip ?? 0).toLocaleString('en-US')}
+                </span>
+              )}
+            </div>
+
+            <p className={`text-[10px] leading-relaxed ${mutedCls}`}>
+              بعد از بسته شدن هر ترید موفق با سود حداقل{' '}
+              <span dir="ltr" className="font-mono-num font-bold">{filters.postWinAlertSkip.minProfitPct}%</span>،
+              برای{' '}
+              <span dir="ltr" className="font-mono-num font-bold">{filters.postWinAlertSkip.skipTradesCount}</span>{' '}
+              سیگنال معامله بعدی آلارم ارسال نمی‌شود، در سود/زیان و نمودار سرمایه محاسبه نمی‌گردد و روی چارت با برچسب{' '}
+              <span dir="ltr" className="font-mono-num font-semibold text-violet-500 dark:text-violet-300">Skip Alert</span>{' '}
+              نشان داده می‌شود.
             </p>
           </div>
         )}

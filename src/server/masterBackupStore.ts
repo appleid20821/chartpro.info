@@ -42,8 +42,8 @@ export interface ServerMasterWorkspaceBackup {
 const SAFE_BACKUP_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const MAX_BACKUPS_PER_USER = 20;
 const MAX_TABS_PER_BACKUP = 60;
-const MAX_STORAGE_ENTRIES = 600;
-const MAX_BACKUP_BYTES = 6 * 1024 * 1024; // 6 MB per single backup
+const MAX_STORAGE_ENTRIES = 1200;
+const MAX_BACKUP_BYTES = 12 * 1024 * 1024; // 12 MB per single backup (supports full 16-chart multi-tab workspaces)
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const EXCLUDED_STORAGE_KEYS = new Set([
   'ethlab_master_backups_v1',
@@ -219,7 +219,7 @@ export function registerMasterBackupRoutes(
     }
     const serialized = JSON.stringify(data);
     if (Buffer.byteLength(serialized, 'utf8') > MAX_BACKUP_BYTES) {
-      throw new Error('حجم این بکاپ بیش از حد مجاز (۶ مگابایت) است.');
+      throw new Error('حجم این بکاپ بیش از حد مجاز (۱۲ مگابایت) است.');
     }
     const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, serialized, 'utf8');
@@ -285,7 +285,7 @@ export function registerMasterBackupRoutes(
 
   app.put(
     '/api/workspace/master-backups/:id',
-    express.json({ limit: '6mb' }),
+    express.json({ limit: '12mb' }),
     async (req: Request, res: Response) => {
       try {
         const hasBearer =

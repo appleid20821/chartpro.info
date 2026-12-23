@@ -169,8 +169,15 @@ export interface TrendAdxFilter {
   maxAdx: number; // 0 = off
 }
 
+export interface PostWinAlertSkipFilter {
+  enabled: boolean;
+  minProfitPct: number; // e.g. 2 = >= +2% net profit on a closed winning trade
+  skipTradesCount: number; // 1..50 subsequent trade signals whose alert is skipped
+}
+
 export interface EntryFiltersConfig {
   postSlCooldown?: PostSlCooldownFilter;
+  postWinAlertSkip?: PostWinAlertSkipFilter;
   atrVolatility?: AtrVolatilityFilter;
   volumeRatio?: VolumeRatioFilter;
   sessionTime?: SessionTimeFilter;
@@ -180,6 +187,7 @@ export interface EntryFiltersConfig {
 export interface FilteredEntryBreakdown {
   candleSize: number;
   postSlCooldown: number;
+  postWinAlertSkip?: number;
   atrVolatility: number;
   volumeRatio: number;
   sessionTime: number;
@@ -198,6 +206,7 @@ export interface BacktestSettings {
   takeProfitPct: number; // 0 = disabled
   allowShort: boolean;
   tradeDirection?: TradeDirection; // 'both' | 'long_only' | 'short_only'
+  ignoreOppositeSignalExit?: boolean; // in long_only/short_only mode, do not close open position on opposite entry signal
   reverseSignals?: boolean; // invert Long <-> Short entries
   // Independent toggles & advanced Trailing Stop configuration
   stopLossEnabled?: boolean;
@@ -249,6 +258,8 @@ export interface LiveRiskLevels {
   takeProfitPrice: number | null;
   trailingType?: TrailingStopType;
   trailingActivated?: boolean;
+  /** True when this open position's alert was skipped by the Post-Win Alert Skip filter */
+  alertSkipped?: boolean;
 }
 
 export interface LockedRiskExit {
@@ -272,10 +283,14 @@ export interface TradeRecord {
   commission: number;
   barsHeld: number;
   exitReason: 'سیگنال' | 'حد سود' | 'حد ضرر' | 'استاپ تریل' | 'لیکویید' | 'بسته در پایان';
+  /** Exact fixed SL / trailing stop / TP line level that triggered this risk exit (unclamped by candle open gap) */
+  riskLevelPrice?: number;
   liquidationPrice?: number;
   leverage?: number;
   marginMode?: MarginMode;
   marginUsed?: number;
+  /** True when this trade's alert was skipped by the Post-Win Alert Skip filter */
+  alertSkipped?: boolean;
 }
 
 export type ChartMarkerKind =
@@ -285,7 +300,8 @@ export type ChartMarkerKind =
   | 'stopLoss'
   | 'trailingStop'
   | 'liquidation'
-  | 'signalExit';
+  | 'signalExit'
+  | 'alertSkipped';
 
 export interface LiquidationEvent {
   tradeId: number;
@@ -307,6 +323,7 @@ export interface ChartMarker {
   shape: 'arrowUp' | 'arrowDown' | 'circle' | 'square';
   text: string;
   kind?: ChartMarkerKind;
+  alertSkipped?: boolean;
 }
 
 export interface TrailingStopExitPoint {

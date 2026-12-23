@@ -4144,6 +4144,7 @@ function runPineBacktestCore(
   let maxDrawdown = 0;
   let maxDrawdownPct = 0;
   let totalTradesCount = 0;
+  let tradeRecordSeq = 0;
   let winningTrades = 0;
   let losingTrades = 0;
   let grossProfit = 0;
@@ -4169,6 +4170,7 @@ function runPineBacktestCore(
     sarAf: number;
     sarEp: number;
     stepLevel: number;
+    alertSkipped?: boolean;
   }
 
   const portfolio: { position: OpenPosition | null } = { position: null };
@@ -4210,6 +4212,7 @@ function runPineBacktestCore(
     settings.showRiskLevelsOnChart === true &&
     (slRate > 0 || tpRate > 0 || trailEnabled);
   const reverseSignals = Boolean(settings.reverseSignals);
+  const ignoreOppositeSignalExit = Boolean(settings.ignoreOppositeSignalExit);
   const tradeDirection: 'both' | 'long_only' | 'short_only' =
     settings.tradeDirection === 'long_only' ||
     settings.tradeDirection === 'short_only' ||
@@ -4233,6 +4236,7 @@ function runPineBacktestCore(
   const candleFilterLogic = normalizeEntryCandleFilterLogic(settings.entryCandleFilterLogic);
   const proFilters = normalizeEntryFilters(settings.entryFilters);
   const cooldownCfg = proFilters.postSlCooldown;
+  const winAlertSkipCfg = proFilters.postWinAlertSkip;
   const atrVolCfg = proFilters.atrVolatility;
   const volRatioCfg = proFilters.volumeRatio;
   const sessCfg = proFilters.sessionTime;
@@ -4267,11 +4271,13 @@ function runPineBacktestCore(
 
   let consecutiveSlStreak = 0;
   let cooldownUntilBar = -1;
+  let winAlertSkipRemaining = 0;
 
   let filteredEntryCount = 0;
   const filteredBreakdown = {
     candleSize: 0,
     postSlCooldown: 0,
+    postWinAlertSkip: 0,
     atrVolatility: 0,
     volumeRatio: 0,
     sessionTime: 0,
@@ -4493,7 +4499,8 @@ function runPineBacktestCore(
     exitPrice: number,
     exitTime: number,
     exitBar: number,
-    reason: TradeRecord['exitReason']
+    reason: TradeRecord['exitReason'],
+    riskLevelPrice?: number
   ) => {
     const pos = portfolio.position;
     if (!pos) return;
@@ -4508,6 +4515,8 @@ function runPineBacktestCore(
     let netPnl = grossPnl - totalCommission;
     let pnlPct = 0;
 
+    const isSkipped = Boolean(pos.alertSkipped);
+
     if (reason === 'لیکویید') {
       const lossUsd =
         marginMode === 'cross'
@@ -4515,10 +4524,12 @@ function runPineBacktestCore(
           : Math.min(Math.max(0, equity), pos.marginUsed);
       netPnl = -lossUsd;
       pnlPct = pos.marginUsed > 0 ? -(lossUsd / pos.marginUsed) * 100 : -100;
-      equity = Math.max(0, equity - lossUsd);
-      liquidationCount++;
-      totalLiquidatedLoss += lossUsd;
-      liquidationTimeSet.add(exitTime);
+      if (!isSkipped) {
+        equity = Math.max(0, equity - lossUsd);
+        liquidationCount++;
+        totalLiquidatedLoss += lossUsd;
+        liquidationTimeSet.add(exitTime);
+      }
     } else {
       if (liqEnabled) {
         const maxLossCap = marginMode === 'cross' ? Math.max(0, equity) : pos.marginUsed;
@@ -4526,54 +4537,72 @@ function runPineBacktestCore(
           netPnl = -maxLossCap;
         }
         pnlPct = pos.marginUsed > 0 ? (netPnl / pos.marginUsed) * 100 : 0;
-        equity = Math.max(0, equity + netPnl);
+        if (!isSkipped) {
+          equity = Math.max(0, equity + netPnl);
+        }
       } else {
         const entryNotional = pos.entryPrice * pos.quantity;
         pnlPct = entryNotional > 0 ? (netPnl / entryNotional) * 100 : 0;
-        equity += netPnl;
+        if (!isSkipped) {
+          equity += netPnl;
+        }
       }
     }
 
-    cumulativeRealizedPnl += netPnl;
-    totalTradesCount++;
+    tradeRecordSeq++;
 
-    if (netPnl >= 0) {
-      grossProfit += netPnl;
-      winningTrades++;
-    } else {
-      grossLoss += Math.abs(netPnl);
-      losingTrades++;
-    }
+    if (!isSkipped) {
+      cumulativeRealizedPnl += netPnl;
+      totalTradesCount++;
 
-    // Track Post-SL Cooldown streak
-    if (reason === 'حد ضرر' || reason === 'لیکویید') {
-      consecutiveSlStreak++;
-      if (cooldownCfg.enabled && consecutiveSlStreak >= cooldownCfg.consecutiveSlCount) {
-        const nextUntil = exitBar + cooldownCfg.cooldownBars;
-        if (nextUntil > cooldownUntilBar) cooldownUntilBar = nextUntil;
+      if (netPnl >= 0) {
+        grossProfit += netPnl;
+        winningTrades++;
+      } else {
+        grossLoss += Math.abs(netPnl);
+        losingTrades++;
+      }
+
+      // Track Post-SL Cooldown streak (real trades only)
+      if (reason === 'حد ضرر' || reason === 'لیکویید') {
+        consecutiveSlStreak++;
+        if (cooldownCfg.enabled && consecutiveSlStreak >= cooldownCfg.consecutiveSlCount) {
+          const nextUntil = exitBar + cooldownCfg.cooldownBars;
+          if (nextUntil > cooldownUntilBar) cooldownUntilBar = nextUntil;
+          consecutiveSlStreak = 0;
+        }
+      } else if (reason === 'حد سود' || reason === 'استاپ تریل' || (reason === 'سیگنال' && netPnl >= 0)) {
         consecutiveSlStreak = 0;
       }
-    } else if (reason === 'حد سود' || reason === 'استاپ تریل' || (reason === 'سیگنال' && netPnl >= 0)) {
-      consecutiveSlStreak = 0;
-    }
 
-    if (reason === 'لیکویید') {
-      liquidations.push({
-        tradeId: totalTradesCount,
-        direction: pos.direction,
-        entryTime: pos.entryTime,
-        time: exitTime,
-        entryPrice: pos.entryPrice,
-        liquidationPrice: exitPrice,
-        leverage,
-        marginMode,
-        lossUsd: Math.abs(netPnl),
-        marginUsed: pos.marginUsed,
-      });
+      // Arm Post-Win Alert Skip when a real (non-skipped) closed trade meets the minimum profit % threshold
+      if (
+        winAlertSkipCfg.enabled &&
+        reason !== 'بسته در پایان' &&
+        netPnl > 0 &&
+        pnlPct >= winAlertSkipCfg.minProfitPct
+      ) {
+        winAlertSkipRemaining = winAlertSkipCfg.skipTradesCount;
+      }
+
+      if (reason === 'لیکویید') {
+        liquidations.push({
+          tradeId: tradeRecordSeq,
+          direction: pos.direction,
+          entryTime: pos.entryTime,
+          time: exitTime,
+          entryPrice: pos.entryPrice,
+          liquidationPrice: exitPrice,
+          leverage,
+          marginMode,
+          lossUsd: Math.abs(netPnl),
+          marginUsed: pos.marginUsed,
+        });
+      }
     }
 
     trades.push({
-      id: totalTradesCount,
+      id: tradeRecordSeq,
       direction: pos.direction,
       entryTime: pos.entryTime,
       exitTime,
@@ -4585,6 +4614,10 @@ function runPineBacktestCore(
       commission: totalCommission,
       barsHeld: Math.max(1, exitBar - pos.entryBar),
       exitReason: reason,
+      ...(typeof riskLevelPrice === 'number' && Number.isFinite(riskLevelPrice) && riskLevelPrice > 0
+        ? { riskLevelPrice }
+        : {}),
+      ...(pos.alertSkipped ? { alertSkipped: true } : {}),
       ...(liqEnabled
         ? {
             liquidationPrice: pos.liquidationPrice ?? undefined,
@@ -4603,11 +4636,32 @@ function runPineBacktestCore(
         reason === 'سیگنال' ||
         reason === 'لیکویید')
     ) {
+      const baseExitText =
+        reason === 'لیکویید'
+          ? `LIQ ${leverage}x`
+          : reason === 'حد سود'
+            ? 'TP'
+            : reason === 'استاپ تریل'
+              ? 'TSL'
+              : reason === 'سیگنال'
+                ? 'Exit'
+                : 'SL';
+      const baseExitKind: ChartMarker['kind'] =
+        reason === 'لیکویید'
+          ? 'liquidation'
+          : reason === 'حد سود'
+            ? 'takeProfit'
+            : reason === 'استاپ تریل'
+              ? 'trailingStop'
+              : reason === 'سیگنال'
+                ? 'signalExit'
+                : 'stopLoss';
       markers.push({
         time: exitTime,
         position: pos.direction === 'long' ? 'aboveBar' : 'belowBar',
-        color:
-          reason === 'لیکویید'
+        color: pos.alertSkipped
+          ? '#A78BFA'
+          : reason === 'لیکویید'
             ? '#EF4444'
             : reason === 'حد سود'
               ? '#10B981'
@@ -4617,26 +4671,9 @@ function runPineBacktestCore(
                   ? '#38BDF8'
                   : '#F43F5E',
         shape: reason === 'لیکویید' ? 'square' : 'circle',
-        text:
-          reason === 'لیکویید'
-            ? `LIQ ${leverage}x`
-            : reason === 'حد سود'
-              ? 'TP'
-              : reason === 'استاپ تریل'
-                ? 'TSL'
-                : reason === 'سیگنال'
-                  ? 'Exit'
-                  : 'SL',
-        kind:
-          reason === 'لیکویید'
-            ? 'liquidation'
-            : reason === 'حد سود'
-              ? 'takeProfit'
-              : reason === 'استاپ تریل'
-                ? 'trailingStop'
-                : reason === 'سیگنال'
-                  ? 'signalExit'
-                  : 'stopLoss',
+        text: pos.alertSkipped ? `${baseExitText} · Skip` : baseExitText,
+        kind: pos.alertSkipped ? 'alertSkipped' : baseExitKind,
+        ...(pos.alertSkipped ? { alertSkipped: true } : {}),
       });
     }
 
@@ -4717,6 +4754,14 @@ function runPineBacktestCore(
       }
     }
 
+    let isAlertSkipped = false;
+    if (winAlertSkipCfg.enabled && winAlertSkipRemaining > 0) {
+      isAlertSkipped = true;
+      winAlertSkipRemaining--;
+      filteredEntryCount++;
+      filteredBreakdown.postWinAlertSkip++;
+    }
+
     portfolio.position = {
       direction,
       entryPrice: price,
@@ -4735,15 +4780,23 @@ function runPineBacktestCore(
       sarAf: trailSarStep,
       sarEp: price,
       stepLevel: 0,
+      alertSkipped: isAlertSkipped,
     };
 
     if (includeMarkers) {
       markers.push({
         time,
         position: direction === 'long' ? 'belowBar' : 'aboveBar',
-        color: direction === 'long' ? '#10B981' : '#F43F5E',
+        color: isAlertSkipped ? '#A78BFA' : direction === 'long' ? '#10B981' : '#F43F5E',
         shape: direction === 'long' ? 'arrowUp' : 'arrowDown',
-        text: direction === 'long' ? 'Long' : 'Short',
+        text: isAlertSkipped
+          ? direction === 'long'
+            ? 'Long · Skip Alert'
+            : 'Short · Skip Alert'
+          : direction === 'long'
+            ? 'Long'
+            : 'Short',
+        ...(isAlertSkipped ? { kind: 'alertSkipped' as const, alertSkipped: true } : {}),
       });
     }
   };
@@ -4865,7 +4918,7 @@ function runPineBacktestCore(
           ? lockedExitMap.get(`${activePos.entryTime}:${activePos.direction}`)
           : undefined;
       if (lockedExit && barTime >= lockedExit.exitTime) {
-        closePosition(lockedExit.exitPrice, barTime, i, lockedExit.exitReason);
+        closePosition(lockedExit.exitPrice, barTime, i, lockedExit.exitReason, lockedExit.exitPrice);
         closedByRiskThisBar = true;
       } else {
       const fSl = activePos.fixedStopPrice;
@@ -4896,15 +4949,15 @@ function runPineBacktestCore(
         const hitLiq = liqP !== null && barLow <= liqP;
 
         if (hitLiq && (!hitStop || (effectiveStop !== null && liqP >= effectiveStop))) {
-          closePosition(liqP, barTime, i, 'لیکویید');
+          closePosition(liqP, barTime, i, 'لیکویید', liqP);
           closedByRiskThisBar = true;
         } else if (hitStop && effectiveStop !== null) {
           const fillPrice = Math.min(barOpen, effectiveStop);
-          closePosition(fillPrice, barTime, i, stopReason);
+          closePosition(fillPrice, barTime, i, stopReason, effectiveStop);
           closedByRiskThisBar = true;
         } else if (tp !== null && barHigh >= tp) {
           const fillPrice = Math.max(barOpen, tp);
-          closePosition(fillPrice, barTime, i, 'حد سود');
+          closePosition(fillPrice, barTime, i, 'حد سود', tp);
           closedByRiskThisBar = true;
         }
       } else {
@@ -4930,15 +4983,15 @@ function runPineBacktestCore(
         const hitLiq = liqP !== null && barHigh >= liqP;
 
         if (hitLiq && (!hitStop || (effectiveStop !== null && liqP <= effectiveStop))) {
-          closePosition(liqP, barTime, i, 'لیکویید');
+          closePosition(liqP, barTime, i, 'لیکویید', liqP);
           closedByRiskThisBar = true;
         } else if (hitStop && effectiveStop !== null) {
           const fillPrice = Math.max(barOpen, effectiveStop);
-          closePosition(fillPrice, barTime, i, stopReason);
+          closePosition(fillPrice, barTime, i, stopReason, effectiveStop);
           closedByRiskThisBar = true;
         } else if (tp !== null && barLow <= tp) {
           const fillPrice = Math.min(barOpen, tp);
-          closePosition(fillPrice, barTime, i, 'حد سود');
+          closePosition(fillPrice, barTime, i, 'حد سود', tp);
           closedByRiskThisBar = true;
         }
       }
@@ -4961,7 +5014,7 @@ function runPineBacktestCore(
               barClose <= newTSl || (barClose < barOpen && barLow <= newTSl);
             if (hitAfterPeak) {
               const fillPrice = Math.min(barHigh, Math.max(barLow, newTSl));
-              closePosition(fillPrice, barTime, i, 'استاپ تریل');
+              closePosition(fillPrice, barTime, i, 'استاپ تریل', newTSl);
               closedByRiskThisBar = true;
             }
           } else {
@@ -4970,7 +5023,7 @@ function runPineBacktestCore(
               barClose >= newTSl || (barClose > barOpen && barHigh >= newTSl);
             if (hitAfterTrough) {
               const fillPrice = Math.min(barHigh, Math.max(barLow, newTSl));
-              closePosition(fillPrice, barTime, i, 'استاپ تریل');
+              closePosition(fillPrice, barTime, i, 'استاپ تریل', newTSl);
               closedByRiskThisBar = true;
             }
           }
@@ -4997,7 +5050,7 @@ function runPineBacktestCore(
             closePosition(barClose, barTime, i, 'سیگنال');
           }
         } else if (effectiveType === 'entry_long') {
-          if (portfolio.position?.direction === 'short') {
+          if (portfolio.position?.direction === 'short' && !(ignoreOppositeSignalExit && !canOpenLong)) {
             closePosition(barClose, barTime, i, 'سیگنال');
           }
           if (canOpenLong && !portfolio.position) {
@@ -5006,7 +5059,7 @@ function runPineBacktestCore(
             }
           }
         } else if (effectiveType === 'entry_short') {
-          if (portfolio.position?.direction === 'long') {
+          if (portfolio.position?.direction === 'long' && !(ignoreOppositeSignalExit && !canOpenShort)) {
             closePosition(barClose, barTime, i, 'سیگنال');
           }
           if (canOpenShort && !portfolio.position) {
@@ -5026,10 +5079,10 @@ function runPineBacktestCore(
       if (tpPlot && curPos.takeProfitPrice !== null) tpPlot[i] = curPos.takeProfitPrice;
     }
 
-    // 3. Mark-to-market equity
+    // 3. Mark-to-market equity (exclude alert-skipped virtual trades)
     let unrealized = 0;
     const mtmPos = portfolio.position;
-    if (mtmPos) {
+    if (mtmPos && !mtmPos.alertSkipped) {
       unrealized =
         mtmPos.direction === 'long'
           ? (barClose - mtmPos.entryPrice) * mtmPos.quantity
@@ -5068,6 +5121,7 @@ function runPineBacktestCore(
       takeProfitPrice: p.takeProfitPrice,
       trailingType: trailEnabled ? trailType : undefined,
       trailingActivated: p.trailingActivated,
+      ...(p.alertSkipped ? { alertSkipped: true } : {}),
     };
     closePosition(close[n - 1], times[n - 1], n - 1, 'بسته در پایان');
     rawEquity[n - 1] = equity;

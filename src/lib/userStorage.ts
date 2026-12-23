@@ -169,6 +169,10 @@ export function sanitizeSettings(raw: Partial<BacktestSettings> | null | undefin
             ? 'both'
             : 'long_only'
           : (fallback.tradeDirection ?? (fallback.allowShort ? 'both' : 'long_only')),
+    ignoreOppositeSignalExit:
+      typeof raw?.ignoreOppositeSignalExit === 'boolean'
+        ? raw.ignoreOppositeSignalExit
+        : (fallback.ignoreOppositeSignalExit ?? false),
     reverseSignals:
       typeof raw?.reverseSignals === 'boolean'
         ? raw.reverseSignals
